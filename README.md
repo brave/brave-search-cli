@@ -325,6 +325,8 @@ To send `http://` requests through a proxy on the same machine (for example in a
 | `spellcheck` | Spell-check a query | `.results[0].query` |
 | `pois` | POI details by ID | (use IDs from `places`) |
 | `descriptions` | AI-generated POI descriptions | `.results[].description` |
+| `local-suggest` | Place suggestions for a query near a location | `.results[]` → `{name, kind, address}` |
+| `rich` | Rich real-time result (weather, stocks, sports...) by callback key | (use `.rich.hint.callback_key` from `web --enable-rich-callback`) |
 | `council` | **Collective intelligence**: frontier AI models research one subject in parallel, each grounded in live Brave Search ([details](#council)) | `.quorum.delivered`, `.members[]` → `{model, status, action, file}` |
 | `config` | Manage configuration | `set-key`, `show-key`, `show`, `path` |
 
@@ -359,7 +361,7 @@ bx images "system architecture diagram microservices" | jq '.results[].thumbnail
 bx suggest "how to implement" --count 10 | jq '.results[].query'
 
 # Local places
-bx places --location "San Francisco CA US" -q "coffee" | jq '.results[].title'
+bx places "coffee" --location "San Francisco CA US" | jq '.results[].title'
 
 # Location-aware web search
 bx web "restaurants near me" --lat 37.7749 --long -122.4194 --city "San Francisco"

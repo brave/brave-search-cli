@@ -23,7 +23,7 @@ use clap::{Args, Parser, Subcommand};
 ///   Need a synthesized answer with citations? → answers
 ///   Need raw search results or result filtering? → web
 ///   Want the collective intelligence of frontier AI models? → council (paid; $10 default limit)
-///   Other: news, images, videos, places, suggest, spellcheck
+///   Other: news, images, videos, places, suggest, spellcheck, local-suggest
 ///   Restrict to / exclude specific domains? → --include-site / --exclude-site on context/web/news
 ///   Custom ranking (boost docs, discard spam)? → --goggles on context/web/news
 ///
@@ -91,7 +91,7 @@ enum Command {
     /// version lookups, best practices, security advisories.
     ///
     /// Token budget: --max-tokens (total), --max-tokens-per-url (per source).
-    /// Relevance: --threshold (strict|balanced|lenient).
+    /// Relevance: --threshold (strict|balanced|lenient). Recency: --freshness.
     ///
     /// Output: .grounding.generic[] — array of {url, title, snippets[]}
     ///
@@ -146,7 +146,7 @@ enum Command {
     ///   bx web "rust error handling" --goggles '$boost=3,site=docs.rs' --count 5
     ///
     /// Result types (filter with --result-filter):
-    ///   web, discussions, faq, infobox, news, videos, query, summarizer, locations
+    ///   web, discussions, faq, infobox, news, videos, query, locations, rich
     #[command(verbatim_doc_comment)]
     Web(WebArgs),
 
@@ -189,6 +189,7 @@ enum Command {
     /// Search by query and/or location. Provide location via --location string
     /// or --latitude/--longitude coordinates. Returns names, addresses, ratings, hours.
     /// Query is optional — you can search by location alone.
+    /// To complete a place name as it is typed: bx local-suggest.
     ///
     /// Output: .results[] — array of {title, postal_address, contact}
     ///
@@ -234,6 +235,28 @@ enum Command {
     ///   bx descriptions PLACE_ID_1 PLACE_ID_2 | jq '.results[].description'
     #[command(verbatim_doc_comment, hide = true)]
     Descriptions(DescriptionsArgs),
+
+    /// Place suggestions for a query near a location
+    ///
+    /// Give the location as --location or as --latitude with --longitude, not both.
+    /// Needs a plan with local suggest.
+    ///
+    /// Examples:
+    ///   bx local-suggest "coffee" --location "san francisco ca united states"
+    ///   bx local-suggest "pizza" --latitude 37.7749 --longitude -122.4194 --count 10
+    #[command(verbatim_doc_comment)]
+    LocalSuggest(LocalSuggestArgs),
+
+    /// Rich real-time result (weather, stocks, sports...) for a web search, by callback key
+    ///
+    /// The key is .rich.hint.callback_key in the output of `bx web --enable-rich-callback`,
+    /// present when the query has a rich result. Needs a plan with rich results.
+    ///
+    /// Examples:
+    ///   key=$(bx web "weather in london" --enable-rich-callback | jq -r '.rich.hint.callback_key // empty')
+    ///   bx rich "$key" | jq .
+    #[command(verbatim_doc_comment, hide = true)]
+    Rich(RichArgs),
 
     /// Harness the collective intelligence of frontier AI models, grounded in live Brave Search
     ///
@@ -320,6 +343,7 @@ struct GogglesArgs {
     /// Target by domain (site=) or URL path pattern (/docs/$boost=3).
     /// Actions: $boost=N (1-10), $downrank=N (1-10), $discard. One rule per line.
     /// Repeatable: --goggles '$site=docs.rs' --goggles '$discard' (joined with newlines)
+    /// With a hosted URL among them: sent as a list, 3 at most (each URL, then the inline rules).
     /// Inline:    --goggles '$boost=3,site=docs.python.org'  (use \n for multiple rules)
     /// File:      --goggles @rules.goggle  (reads local file, ideal for agents)
     /// Stdin:     --goggles @-  (reads from stdin)
@@ -359,11 +383,11 @@ struct WebArgs {
     #[arg(long)]
     ui_lang: Option<String>,
 
-    /// Number of results
+    /// Number of web results (max 20)
     #[arg(long)]
     count: Option<u16>,
 
-    /// Result offset for pagination
+    /// Zero-based page of `count` results (max 9)
     #[arg(long)]
     offset: Option<u16>,
 
@@ -385,7 +409,7 @@ struct WebArgs {
           value_parser = clap::builder::BoolishValueParser::new())]
     spellcheck: Option<bool>,
 
-    /// Comma-separated result types: discussions,faq,infobox,news,query,summarizer,videos,web,locations
+    /// Comma-separated result types: discussions,faq,infobox,news,query,videos,web,locations,rich
     #[arg(long)]
     result_filter: Option<String>,
 
@@ -407,6 +431,21 @@ struct WebArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "true",
           value_parser = clap::builder::BoolishValueParser::new())]
     operators: Option<bool>,
+
+    /// Try relaxed operator matching first; keep the original results if nothing matches [omit: API default, --operators-fallback: enable, --operators-fallback false: disable]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    operators_fallback: Option<bool>,
+
+    /// Add fetched_content_timestamp to each result [omit: API default, --include-fetch-metadata: enable, --include-fetch-metadata false: disable]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    include_fetch_metadata: Option<bool>,
+
+    /// Rich results (weather, stocks, sports...): adds .rich.hint.callback_key for `bx rich` [omit: API default, --enable-rich-callback: enable, --enable-rich-callback false: disable]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    enable_rich_callback: Option<bool>,
 
     /// Latitude for location-aware results
     #[arg(long, allow_hyphen_values = true)]
@@ -514,6 +553,16 @@ struct VideosArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "true",
           value_parser = clap::builder::BoolishValueParser::new())]
     operators: Option<bool>,
+
+    /// Try relaxed operator matching first; keep the original results if nothing matches [omit: API default, --operators-fallback: enable, --operators-fallback false: disable]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    operators_fallback: Option<bool>,
+
+    /// Add fetched_content_timestamp to each result [omit: API default, --include-fetch-metadata: enable, --include-fetch-metadata false: disable]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    include_fetch_metadata: Option<bool>,
 }
 
 #[derive(Parser)]
@@ -569,6 +618,16 @@ struct NewsArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "true",
           value_parser = clap::builder::BoolishValueParser::new())]
     operators: Option<bool>,
+
+    /// Try relaxed operator matching first; keep the original results if nothing matches [omit: API default, --operators-fallback: enable, --operators-fallback false: disable]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    operators_fallback: Option<bool>,
+
+    /// Add fetched_content_timestamp to each result [omit: API default, --include-fetch-metadata: enable, --include-fetch-metadata false: disable]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    include_fetch_metadata: Option<bool>,
 }
 
 #[derive(Parser)]
@@ -636,7 +695,7 @@ struct AnswersArgs {
     #[arg(long, value_parser = ["off", "moderate", "strict"])]
     safesearch: Option<String>,
 
-    /// Maximum completion tokens
+    /// Maximum completion tokens (accepted for OpenAI compatibility; the API currently ignores it)
     #[arg(long)]
     max_completion_tokens: Option<u32>,
 
@@ -644,7 +703,7 @@ struct AnswersArgs {
     #[arg(long, conflicts_with = "no_stream")]
     enable_citations: bool,
 
-    /// Inline entity tags (streaming only; not in research mode)
+    /// Inline entity tags (streaming only; not in research mode; currently has no effect)
     #[arg(long, conflicts_with = "no_stream")]
     enable_entities: bool,
 
@@ -652,27 +711,27 @@ struct AnswersArgs {
     #[arg(long, conflicts_with_all = ["enable_citations", "enable_entities", "no_stream"])]
     enable_research: bool,
 
-    /// Allow thinking in research mode
+    /// Allow thinking in research mode (accepted for compatibility; the API currently ignores it)
     #[arg(long)]
     research_allow_thinking: Option<bool>,
 
-    /// Max tokens per research query
+    /// Max tokens per research query (1024-16384, default 8192)
     #[arg(long)]
     research_max_tokens_per_query: Option<u32>,
 
-    /// Max research queries
+    /// Max research queries (1-50, default 20)
     #[arg(long)]
     research_max_queries: Option<u32>,
 
-    /// Max research iterations
+    /// Max research iterations (1-5, default 4)
     #[arg(long)]
     research_max_iterations: Option<u32>,
 
-    /// Max research seconds
+    /// Max research seconds (1-300, default 180)
     #[arg(long)]
     research_max_seconds: Option<u32>,
 
-    /// Max results per research query
+    /// Max results per research query (1-60, default 30)
     #[arg(long)]
     research_max_results_per_query: Option<u32>,
 
@@ -711,41 +770,71 @@ struct ContextArgs {
     #[arg(long)]
     search_lang: Option<String>,
 
-    /// Number of results
+    /// Search results considered for the context (1-50, default 20)
     #[arg(long)]
     count: Option<u16>,
 
-    /// Max URLs to include
+    /// Safe search: off, moderate, strict [omit: no filtering, except local results]
+    #[arg(long, value_parser = ["off", "moderate", "strict"])]
+    safesearch: Option<String>,
+
+    /// Freshness: pd (past day), pw (past week), pm (past month), py (past year), or YYYY-MM-DDtoYYYY-MM-DD
+    #[arg(long)]
+    freshness: Option<String>,
+
+    /// Spellcheck [omit: API default, --spellcheck: enable, --spellcheck false: disable]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    spellcheck: Option<bool>,
+
+    /// Enable search operators in the query (site:, intitle:, etc.)
+    /// Full list: https://search.brave.com/help/operators
+    /// [omit: API default, --operators: enable, --operators false: disable]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    operators: Option<bool>,
+
+    /// Try relaxed operator matching first; keep the original results if nothing matches [omit: API default, --operators-fallback: enable, --operators-fallback false: disable]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    operators_fallback: Option<bool>,
+
+    /// Max URLs to include (1-50, default 20)
     #[arg(long, visible_alias = "max-urls")]
     maximum_number_of_urls: Option<u32>,
 
-    /// Max total tokens
+    /// Max total tokens (1024-32768, default 8192)
     #[arg(long, visible_alias = "max-tokens")]
     maximum_number_of_tokens: Option<u32>,
 
-    /// Max snippets
-    #[arg(long, visible_alias = "max-snippets")]
+    /// Ignored by the API
+    #[arg(long, alias = "max-snippets", hide = true)]
     maximum_number_of_snippets: Option<u32>,
 
-    /// Max tokens per URL
+    /// Max tokens per URL (512-8192, default 4096)
     #[arg(long, visible_alias = "max-tokens-per-url")]
     maximum_number_of_tokens_per_url: Option<u32>,
 
-    /// Max snippets per URL
-    #[arg(long, visible_alias = "max-snippets-per-url")]
+    /// Ignored by the API
+    #[arg(long, alias = "max-snippets-per-url", hide = true)]
     maximum_number_of_snippets_per_url: Option<u32>,
 
-    /// Threshold mode: strict, balanced, lenient
+    /// Threshold mode: strict, balanced, lenient (default)
     #[arg(long, visible_alias = "threshold", value_parser = ["strict", "balanced", "lenient"])]
     context_threshold_mode: Option<String>,
 
     #[command(flatten)]
     goggles_args: GogglesArgs,
 
-    /// Local results [omit: API default, --enable-local: enable, --enable-local false: disable]
+    /// Local results [omit: on when --lat/--long or --city is given, --enable-local: enable, --enable-local false: disable]
     #[arg(long, num_args = 0..=1, default_missing_value = "true",
           value_parser = clap::builder::BoolishValueParser::new())]
     enable_local: Option<bool>,
+
+    /// Add site name, favicon, thumbnail, description and fetch time to .sources [omit: API default, --enable-source-metadata: enable, --enable-source-metadata false: disable]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    enable_source_metadata: Option<bool>,
 
     /// Latitude for location-aware results
     #[arg(long, allow_hyphen_values = true)]
@@ -755,8 +844,8 @@ struct ContextArgs {
     #[arg(long, requires = "lat", allow_hyphen_values = true)]
     long: Option<String>,
 
-    /// Timezone
-    #[arg(long)]
+    /// Ignored by the API
+    #[arg(long, hide = true)]
     timezone: Option<String>,
 
     /// City
@@ -800,6 +889,10 @@ struct PlacesArgs {
     /// Search radius in meters
     #[arg(long)]
     radius: Option<String>,
+
+    /// User position as <latitude>x<longitude> (e.g. 40.7128x-74.0060), used to compute each result's distance
+    #[arg(long, allow_hyphen_values = true)]
+    geoloc: Option<String>,
 
     /// Number of results
     #[arg(long)]
@@ -863,6 +956,41 @@ struct DescriptionsArgs {
     ids: Vec<String>,
 }
 
+#[derive(Parser)]
+struct LocalSuggestArgs {
+    /// Query to suggest places for
+    #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    q: String,
+
+    /// Latitude
+    #[arg(long, requires = "longitude", allow_hyphen_values = true)]
+    latitude: Option<String>,
+
+    /// Longitude
+    #[arg(long, requires = "latitude", allow_hyphen_values = true)]
+    longitude: Option<String>,
+
+    /// Location string (alternative to lat/long, e.g. "san francisco ca united states")
+    #[arg(long, conflicts_with_all = ["latitude", "longitude"],
+          required_unless_present = "latitude")]
+    location: Option<String>,
+
+    /// Language
+    #[arg(long)]
+    lang: Option<String>,
+
+    /// Number of suggestions (1-20, default 5)
+    #[arg(long)]
+    count: Option<u16>,
+}
+
+#[derive(Parser)]
+struct RichArgs {
+    /// The .rich.hint.callback_key of a `bx web --enable-rich-callback` response
+    #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    callback_key: String,
+}
+
 // ── Main ─────────────────────────────────────────────────────────────
 
 const SUBCOMMANDS: &[&str] = &[
@@ -877,6 +1005,8 @@ const SUBCOMMANDS: &[&str] = &[
     "spellcheck",
     "pois",
     "descriptions",
+    "local-suggest",
+    "rich",
     "council",
     "config",
     "help",
@@ -1149,6 +1279,10 @@ fn main() {
         Command::Descriptions(args) => {
             cmd_descriptions(&base, &api_key, args, &extras, ep, timeout)
         }
+        Command::LocalSuggest(args) => {
+            cmd_local_suggest(&base, &api_key, args, &extras, ep, timeout)
+        }
+        Command::Rich(args) => cmd_rich(&base, &api_key, args, &extras, ep, timeout),
         Command::Council(args) => council::main(args, &base, &api_key, timeout),
         Command::Config { .. } => unreachable!(),
     }
@@ -1499,16 +1633,36 @@ fn build_site_goggles(include: &[String], exclude: &[String]) -> Option<String> 
 
 impl GogglesArgs {
     /// Resolves goggles from --goggles, --include-site, or --exclude-site.
-    fn resolve(&self) -> Option<String> {
+    fn resolve(&self) -> Option<serde_json::Value> {
         if !self.goggles.is_empty() {
             for v in &self.goggles {
                 warn_shell_expanded_goggles(v);
             }
             let parts: Vec<Cow<str>> = self.goggles.iter().map(|v| resolve_goggles(v)).collect();
-            Some(parts.join("\n"))
+            Some(goggles_value(&parts))
         } else {
-            build_site_goggles(&self.include_site, &self.exclude_site)
+            build_site_goggles(&self.include_site, &self.exclude_site).map(Into::into)
         }
+    }
+}
+
+/// The `goggles` parameter for the resolved `--goggles` values: the inline rules as one
+/// definition, one rule per line. A hosted URL cannot share a string with anything else, so
+/// several goggles are a list: each URL, then the inline rules. Only `https://` is a hosted
+/// URL to the API; an `http://` value is a rule.
+fn goggles_value(parts: &[Cow<str>]) -> serde_json::Value {
+    let (mut list, rules): (Vec<&str>, Vec<&str>) = parts
+        .iter()
+        .map(AsRef::as_ref)
+        .partition(|p| p.starts_with("https://"));
+    let rules = rules.join("\n");
+    if !rules.is_empty() || list.is_empty() {
+        list.push(&rules);
+    }
+    if let [one] = list[..] {
+        one.into()
+    } else {
+        list.into()
     }
 }
 
@@ -1624,10 +1778,19 @@ fn cmd_web(
         ("freshness", a.freshness.map(Into::into)),
         ("text_decorations", a.text_decorations.map(Into::into)),
         ("spellcheck", a.spellcheck.map(Into::into)),
-        ("goggles", goggles_resolved.map(Into::into)),
+        ("goggles", goggles_resolved),
         ("extra_snippets", a.extra_snippets.map(Into::into)),
         ("units", a.units.map(Into::into)),
         ("operators", a.operators.map(Into::into)),
+        ("operators_fallback", a.operators_fallback.map(Into::into)),
+        (
+            "include_fetch_metadata",
+            a.include_fetch_metadata.map(Into::into),
+        ),
+        (
+            "enable_rich_callback",
+            a.enable_rich_callback.map(Into::into),
+        ),
     ]);
     body["q"] = a.q.into();
     // POST body requires result_filter as a JSON array, not a comma-separated string.
@@ -1700,6 +1863,11 @@ fn cmd_videos(
         ("freshness", a.freshness.map(Into::into)),
         ("spellcheck", a.spellcheck.map(Into::into)),
         ("operators", a.operators.map(Into::into)),
+        ("operators_fallback", a.operators_fallback.map(Into::into)),
+        (
+            "include_fetch_metadata",
+            a.include_fetch_metadata.map(Into::into),
+        ),
     ]);
     body["q"] = a.q.into();
     merge_extras(&mut body, extras);
@@ -1732,8 +1900,13 @@ fn cmd_news(
         ("freshness", a.freshness.map(Into::into)),
         ("spellcheck", a.spellcheck.map(Into::into)),
         ("extra_snippets", a.extra_snippets.map(Into::into)),
-        ("goggles", goggles_resolved.map(Into::into)),
+        ("goggles", goggles_resolved),
         ("operators", a.operators.map(Into::into)),
+        ("operators_fallback", a.operators_fallback.map(Into::into)),
+        (
+            "include_fetch_metadata",
+            a.include_fetch_metadata.map(Into::into),
+        ),
     ]);
     body["q"] = a.q.into();
     merge_extras(&mut body, extras);
@@ -1965,6 +2138,11 @@ fn cmd_context(
         ("country", a.country.map(Into::into)),
         ("search_lang", a.search_lang.map(Into::into)),
         ("count", a.count.map(Into::into)),
+        ("safesearch", a.safesearch.map(Into::into)),
+        ("freshness", a.freshness.map(Into::into)),
+        ("spellcheck", a.spellcheck.map(Into::into)),
+        ("operators", a.operators.map(Into::into)),
+        ("operators_fallback", a.operators_fallback.map(Into::into)),
         (
             "maximum_number_of_urls",
             a.maximum_number_of_urls.map(Into::into),
@@ -1989,8 +2167,12 @@ fn cmd_context(
             "context_threshold_mode",
             a.context_threshold_mode.map(Into::into),
         ),
-        ("goggles", goggles_resolved.map(Into::into)),
+        ("goggles", goggles_resolved),
         ("enable_local", a.enable_local.map(Into::into)),
+        (
+            "enable_source_metadata",
+            a.enable_source_metadata.map(Into::into),
+        ),
     ]);
     body["q"] = a.q.into();
     merge_extras(&mut body, extras);
@@ -2030,6 +2212,7 @@ fn cmd_places(
         ("longitude", a.longitude.as_deref()),
         ("location", a.location.as_deref()),
         ("radius", a.radius.as_deref()),
+        ("geoloc", a.geoloc.as_deref()),
         ("count", count_str.as_deref()),
         ("country", a.country.as_deref()),
         ("search_lang", a.search_lang.as_deref()),
@@ -2088,6 +2271,41 @@ fn cmd_descriptions(
     }
     let qs = query::build_query_repeated(&[], &[("ids", &a.ids)], extras);
     let path = format!("{}{qs}", ep.unwrap_or("/res/v1/local/descriptions"));
+    api::get(base, &path, key, timeout);
+}
+
+fn cmd_local_suggest(
+    base: &str,
+    key: &str,
+    a: LocalSuggestArgs,
+    extras: &[(&str, &str)],
+    ep: Option<&str>,
+    timeout: u64,
+) {
+    let count_str = a.count.map(|v| v.to_string());
+    let params: &[(&str, Option<&str>)] = &[
+        ("q", Some(a.q.as_str())),
+        ("latitude", a.latitude.as_deref()),
+        ("longitude", a.longitude.as_deref()),
+        ("location", a.location.as_deref()),
+        ("lang", a.lang.as_deref()),
+        ("count", count_str.as_deref()),
+    ];
+    let qs = query::build_query(params, extras);
+    let path = format!("{}{qs}", ep.unwrap_or("/res/v1/local/suggest"));
+    api::get(base, &path, key, timeout);
+}
+
+fn cmd_rich(
+    base: &str,
+    key: &str,
+    a: RichArgs,
+    extras: &[(&str, &str)],
+    ep: Option<&str>,
+    timeout: u64,
+) {
+    let qs = query::build_query(&[("callback_key", Some(a.callback_key.as_str()))], extras);
+    let path = format!("{}{qs}", ep.unwrap_or("/res/v1/web/rich"));
     api::get(base, &path, key, timeout);
 }
 
