@@ -460,8 +460,8 @@ bx council status review-1    # JSON: phase, done, total
 
 `phase` is `running`, then `ok` (at least `--min-quorum` members delivered), `partial` (fewer)
 or `failed` (none). `stalled` means the run's process is gone; `incomplete` and `unknown` mean
-its files cannot be read. `--out` refuses a directory that holds a run, your home directory,
-and a path inside `.git`. Use a directory only you can write.
+its files cannot be read. `--out` refuses a directory that holds a run or a file named like a
+reply, your home directory, and a path inside `.git`. Use a directory only you can write.
 
 ### Writing the Subject
 

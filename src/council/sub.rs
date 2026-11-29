@@ -335,7 +335,7 @@ fn is_partial(p: &std::path::Path) -> bool {
 }
 
 /// Whether a name starts with a member's `NN-` prefix, in bytes: a file name need not be UTF-8.
-fn seat_named(n: &[u8]) -> bool {
+pub(super) fn seat_named(n: &[u8]) -> bool {
     matches!(n, [d1, d2, b'-', ..] if d1.is_ascii_digit() && d2.is_ascii_digit())
 }
 

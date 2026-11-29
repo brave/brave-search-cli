@@ -277,14 +277,15 @@ pub fn subject_of(
 }
 
 /// Whose key `text` contains, if any. It scans the Brave Search API key and, for every provider,
-/// the key a run would use (`cfg::key_for`: the environment's, else `council.json`'s), whether
-/// or not the panel uses that provider. A key that fails its validation is skipped.
+/// the environment's key and `council.json`'s, whether or not the panel uses that provider. A
+/// key that fails its validation is skipped.
 pub fn key_in(c: &cfg::Council, brave_key: &str, text: &str) -> Option<&'static str> {
     if crate::config::validate_api_key(brave_key).is_ok() && text.contains(brave_key) {
         return Some("Brave Search");
     }
     wire::TABLE.iter().map(|w| w.name).find(|n| {
-        cfg::key_for(c, n).is_some_and(|k| cfg::check_key(n, &k).is_ok() && text.contains(&k))
+        let mut keys = cfg::keys(c, n).into_iter().flatten();
+        keys.any(|k| cfg::check_key(n, &k).is_ok() && text.contains(&k))
     })
 }
 
@@ -380,14 +381,25 @@ const ARTIFACTS: [&str; 6] = [
     "trace.jsonl",
 ];
 
-/// Refuses a directory that holds one of `ARTIFACTS`, which a new run would replace, or a
-/// lock. With `locked` the caller holds the lock, so it is skipped and the answer is final.
+/// Refuses a directory that holds one of `ARTIFACTS` or a file named like a member's, which a
+/// new run would replace, or a lock. With `locked` the caller holds the lock, so it is skipped
+/// and the answer is final.
 pub(super) fn check_unused(dir: &std::path::Path, locked: bool) -> Result<(), String> {
     let lock = (!locked).then_some(super::run::LOCK);
+    let mut entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    // Only a regular file is lost: a link is replaced where it stands, and a directory fails
+    // the write.
+    let members = entries
+        .any(|e| {
+            super::sub::seat_named(e.file_name().as_encoded_bytes())
+                && e.file_type().is_ok_and(|t| t.is_file())
+        })
+        .then_some("a member's file");
     match ARTIFACTS
         .into_iter()
         .chain(lock)
         .find(|n| std::fs::symlink_metadata(dir.join(n)).is_ok())
+        .or(members)
     {
         Some(name) => Err(format!(
             "--out {} already contains {name}; pass an empty or new directory",

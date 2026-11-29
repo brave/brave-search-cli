@@ -1800,10 +1800,9 @@ fn every_tool_call_is_answered_however_many_there_are() {
     assert_eq!(r.manifest()["brave"]["calls"], 16, "8 per member");
 }
 
-/// Written through, a link would publish the subject to a file the planter chose, and a loose
-/// file would keep its mode.
+/// Written through, a link would publish the subject to a file the planter chose.
 #[test]
-fn a_planted_link_or_loose_file_at_an_artifact_is_replaced_at_0600() {
+fn a_planted_link_at_a_members_file_is_replaced_at_0600() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let (port, _) = serve(mock(|_| reply(&prose())));
     let dir = TempDir::new().unwrap();
@@ -1812,11 +1811,9 @@ fn a_planted_link_or_loose_file_at_an_artifact_is_replaced_at_0600() {
 
     let victim = dir.path().join("victim.txt");
     std::fs::write(&victim, "ORIGINAL").unwrap();
-    // Member files: `--out` refuses a directory already holding a fixed artifact name.
+    // A link, because `--out` refuses a directory that holds a fixed artifact name or a regular
+    // file named like a member's.
     symlink(&victim, run.join("00-a_one.md")).unwrap();
-    let loose = run.join("01-b_two.md");
-    std::fs::write(&loose, "stale").unwrap();
-    std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o666)).unwrap();
 
     let out = council_in(port, dir.path(), Some(&run), &[]);
     assert_eq!(
@@ -1967,8 +1964,15 @@ fn a_crashed_runs_leftovers_are_never_credited_to_the_new_run() {
     let dir = TempDir::new().unwrap();
     let run = dir.path().join("run");
     std::fs::create_dir_all(&run).unwrap();
-    std::fs::write(run.join("00-a_one.md.partial"), "stale draft").unwrap();
-    std::fs::write(run.join("00-a_one.transcript.json"), "stale transcript").unwrap();
+    // Links, because `--out` refuses a regular file named like a member's.
+    for (name, text) in [
+        ("00-a_one.md.partial", "stale draft"),
+        ("00-a_one.transcript.json", "stale transcript"),
+    ] {
+        let stale = dir.path().join(name);
+        std::fs::write(&stale, text).unwrap();
+        std::os::unix::fs::symlink(&stale, run.join(name)).unwrap();
+    }
     // Read-only from the first request on, so none of this run's writes land.
     let locked = run.clone();
     let (port, _) = serve(mock(move |_| {
@@ -14484,9 +14488,16 @@ fn a_subject_that_contains_one_of_the_users_keys_is_refused() {
         ("sk-or-v1-mocktoken", "openrouter"),
         ("brave-mock-token", "Brave Search"),
         ("sk-ant-unusedtoken", "anthropic"),
+        // Saved in `council.json`, where the environment's key shadows it.
+        ("sk-or-v1-savedtoken", "openrouter"),
     ] {
         let (port, seen) = serve(mock(|_| reply(&prose())));
         let dir = TempDir::new().unwrap();
+        priced(
+            dir.path(),
+            r#"{"openrouter_api_key":"sk-or-v1-savedtoken"}"#,
+            &[],
+        );
         let out = bx("openrouter", port, dir.path())
             .env("ANTHROPIC_API_KEY", "sk-ant-unusedtoken")
             .args(["council", &format!("review this: token={key} in config")])
@@ -14510,6 +14521,39 @@ fn a_subject_that_contains_one_of_the_users_keys_is_refused() {
             seen.lock().unwrap().is_empty(),
             "{name}: a request was sent"
         );
+    }
+}
+
+/// A member's files are renamed into place, so `--out` into a directory that holds a file named
+/// like one would replace it. The run is refused before any request.
+#[test]
+fn out_into_a_directory_that_holds_a_members_file_is_refused() {
+    for name in [
+        "00-a_one.md",
+        "07-notes.md.partial",
+        "00-a_one.transcript.json",
+    ] {
+        let (port, seen) = serve(mock(|_| reply(&prose())));
+        let dir = TempDir::new().unwrap();
+        let run = dir.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        std::fs::write(run.join(name), "mine").unwrap();
+        // Not a member's file: a run writes no name without the `NN-` prefix here.
+        std::fs::write(run.join("notes.md"), "mine").unwrap();
+        let out = bx("openrouter", port, dir.path())
+            .args(["council", "SUBJECT", "--via", "openrouter", "--out"])
+            .arg(&run)
+            .args(["-m", "a/one", "--progress", "false"])
+            .bounded_output();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{name}: {err}");
+        assert!(err.contains("already contains a member's file"), "{err}");
+        assert_eq!(std::fs::read_to_string(run.join(name)).unwrap(), "mine");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{name}: a request was sent"
+        );
+        assert_eq!(std::fs::read_dir(&run).unwrap().count(), 2, "{name}");
     }
 }
 

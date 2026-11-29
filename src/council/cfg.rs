@@ -407,16 +407,20 @@ pub fn base_url(w: &super::wire::Wire) -> Result<String, String> {
 /// The environment variable, then `council.json`. No flag takes a key, because argv is
 /// world-readable and gets logged.
 pub fn key_for(c: &Council, wire: &str) -> Option<String> {
-    let from_file = match wire {
+    let [env, saved] = keys(c, wire);
+    env.or(saved)
+}
+
+/// The environment's key, and the one in `council.json` that it shadows.
+pub fn keys(c: &Council, wire: &str) -> [Option<String>; 2] {
+    let saved = match wire {
         "anthropic" => &c.anthropic_api_key,
         "openai" => &c.openai_api_key,
         "openrouter" => &c.openrouter_api_key,
-        _ => return None,
+        _ => return [None, None],
     };
-    std::env::var(super::wire::env_of(wire))
-        .ok()
-        .and_then(crate::config::trim_non_empty)
-        .or_else(|| from_file.clone().and_then(crate::config::trim_non_empty))
+    [std::env::var(super::wire::env_of(wire)).ok(), saved.clone()]
+        .map(|k| k.and_then(crate::config::trim_non_empty))
 }
 
 /// Refuses a key that starts with another provider's prefix, before a request sends it to the
