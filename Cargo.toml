@@ -6,7 +6,6 @@ rust-version = "1.99.1"
 description = "A token-efficient CLI for the Brave Search API, built for AI agents and LLMs"
 license = "MPL-2.0"
 repository = "https://github.com/brave/brave-search-cli"
-homepage = "https://github.com/brave/brave-search-cli"
 readme = "README.md"
 keywords = ["brave", "search", "cli", "rag", "llm"]
 categories = ["command-line-utilities", "web-programming"]

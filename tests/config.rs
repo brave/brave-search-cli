@@ -424,6 +424,10 @@ fn nohup_survives_a_hangup_at_the_prompt() {
 /// `&`. When the job stops, the shell sets the terminal to echo whole lines, gives it to the job
 /// and continues it, as bash and zsh do across Ctrl-Z and `fg`. The spawned child is the shell;
 /// it exits with the job's status.
+///
+/// Linux only: macOS revokes a terminal when its session leader, here the shell, exits, so the
+/// modes cannot be read afterwards.
+#[cfg(target_os = "linux")]
 fn as_a_job(c: &mut std::process::Command, background: bool) {
     use std::os::unix::process::CommandExt;
     // SAFETY: async-signal-safe calls only, between fork and exec.
@@ -471,6 +475,7 @@ fn as_a_job(c: &mut std::process::Command, background: bool) {
 
 /// Ctrl-Z (and Ctrl-Y, the delayed suspend of macOS and the BSDs) at the prompt does not stop
 /// it, so no shell turns echo back on before the key is typed.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_suspend_key_at_the_prompt_does_not_unhide_the_key() {
     let dir = tempfile::tempdir().unwrap();
@@ -507,6 +512,7 @@ fn a_suspend_key_at_the_prompt_does_not_unhide_the_key() {
 
 /// `bx config set-key &`, then `fg`: the prompt starts while the shell's line editor holds the
 /// terminal. It waits for the terminal, hides the key, and leaves the modes `fg` set.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_prompt_started_in_the_background_hides_the_key_once_it_has_the_terminal() {
     const BOTH: libc::tcflag_t = libc::ECHO | libc::ICANON;
@@ -543,6 +549,7 @@ fn a_prompt_started_in_the_background_hides_the_key_once_it_has_the_terminal() {
 
 /// A background prompt that cannot be stopped (`SIGTTIN` ignored) never gets the terminal: it
 /// says the input is visible and leaves the modes alone, and its read fails as the kernel rules.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_background_prompt_that_cannot_stop_leaves_the_terminal_alone() {
     use std::os::unix::process::CommandExt;
@@ -591,6 +598,7 @@ fn a_line_too_long_to_be_a_key_is_refused_at_the_prompt() {
 
 /// `bx council set-key` uses the same prompt. In the same background job it says the input is
 /// visible, saves nothing and leaves the terminal's modes alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_background_council_prompt_that_cannot_stop_says_the_input_is_visible() {
     use std::os::unix::process::CommandExt;
