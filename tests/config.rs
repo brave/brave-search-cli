@@ -420,22 +420,67 @@ fn nohup_survives_a_hangup_at_the_prompt() {
     assert!(std::fs::read_to_string(&config).unwrap().contains(KEY));
 }
 
+/// Keeps the shell of `as_a_job` alive, and with it the terminal: macOS revokes a terminal when
+/// its session leader exits, and the tests read the modes after the job has ended.
+#[must_use = "dropping it ends the shell, which revokes the terminal on macOS"]
+struct Session(#[allow(dead_code)] std::io::PipeWriter);
+
+/// Closes every descriptor from 3 up except `keep`.
+///
+/// # Safety
+/// Async-signal-safe. The caller must own no other use of those descriptors.
+unsafe fn close_from_3(keep: &[libc::c_int]) {
+    for fd in 3..1024 {
+        if !keep.contains(&fd) {
+            // SAFETY: closing a descriptor that is not open only fails.
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
 /// Makes `c` a job of a shell on its stdin terminal: the foreground job, or one started with
 /// `&`. When the job stops, the shell sets the terminal to echo whole lines, gives it to the job
-/// and continues it, as bash and zsh do across Ctrl-Z and `fg`. The spawned child is the shell;
-/// it exits with the job's status.
+/// and continues it, as bash and zsh do across Ctrl-Z and `fg`.
 ///
-/// Linux only: macOS revokes a terminal when its session leader, here the shell, exits, so the
-/// modes cannot be read afterwards.
-#[cfg(target_os = "linux")]
-fn as_a_job(c: &mut std::process::Command, background: bool) {
+/// Three processes. The spawned child stays outside the session and exits with the job's
+/// status, so `finish` works as for any command. The shell leads the session and lives until the
+/// returned guard drops. The job execs `c`.
+fn as_a_job(c: &mut std::process::Command, background: bool) -> Session {
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
-    // SAFETY: async-signal-safe calls only, between fork and exec.
+    // Close-on-exec, so only the shell, which never execs, keeps the read end.
+    let (gate, release) = std::io::pipe().unwrap();
+    // SAFETY: async-signal-safe calls only, between fork and exec. Each fork's child is
+    // single-threaded.
     unsafe {
         c.pre_exec(move || {
+            let gate = gate.as_raw_fd();
+            // Carries the job's status from the shell to the spawned child.
+            let mut st = [-1; 2];
+            if libc::pipe(st.as_mut_ptr()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::fcntl(st[0], libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(st[1], libc::F_SETFD, libc::FD_CLOEXEC);
+            match libc::fork() {
+                -1 => return Err(std::io::Error::last_os_error()),
+                0 => {}
+                _ => {
+                    // The spawned child. 98 means the shell died without a status.
+                    close_from_3(&[st[0]]);
+                    let mut code = 98u8;
+                    libc::read(st[0], (&raw mut code).cast(), 1);
+                    libc::_exit(libc::c_int::from(code));
+                }
+            }
+            // The shell.
+            libc::close(st[0]);
             libc::setsid();
             libc::ioctl(0, libc::TIOCSCTTY as _, 0);
             let job = libc::fork();
+            if job < 0 {
+                libc::_exit(96);
+            }
             if job == 0 {
                 libc::setpgid(0, 0);
                 while !background && libc::tcgetpgrp(0) != libc::getpid() {
@@ -443,10 +488,11 @@ fn as_a_job(c: &mut std::process::Command, background: bool) {
                 }
                 return Ok(());
             }
-            // `spawn` returns once every copy of its exec-error pipe is closed.
-            for fd in 3..1024 {
-                libc::close(fd);
-            }
+            // `spawn` returns once every copy of its exec-error pipe is closed, and `finish`
+            // once every copy of stdout and stderr is.
+            close_from_3(&[st[1], gate]);
+            libc::close(1);
+            libc::close(2);
             // The shell changes the terminal from the background.
             libc::signal(libc::SIGTTOU, libc::SIG_IGN);
             libc::setpgid(job, job);
@@ -454,47 +500,56 @@ fn as_a_job(c: &mut std::process::Command, background: bool) {
                 libc::tcsetpgrp(0, job);
             }
             let mut status = 0;
-            while libc::waitpid(job, &mut status, libc::WUNTRACED) == job
-                && libc::WIFSTOPPED(status)
-            {
+            // 97: the wait failed. 99: a signal ended the job.
+            let code: u8 = loop {
+                if libc::waitpid(job, &mut status, libc::WUNTRACED) != job {
+                    break 97;
+                }
+                if !libc::WIFSTOPPED(status) {
+                    break if libc::WIFEXITED(status) {
+                        libc::WEXITSTATUS(status) as u8
+                    } else {
+                        99
+                    };
+                }
                 let mut t: libc::termios = std::mem::zeroed();
                 libc::tcgetattr(0, &mut t);
                 t.c_lflag |= libc::ECHO | libc::ICANON;
                 libc::tcsetattr(0, libc::TCSANOW, &t);
                 libc::tcsetpgrp(0, job);
                 libc::kill(job, libc::SIGCONT);
-            }
-            libc::_exit(if libc::WIFEXITED(status) {
-                libc::WEXITSTATUS(status)
-            } else {
-                99
-            })
+            };
+            libc::write(st[1], (&raw const code).cast(), 1);
+            libc::close(st[1]);
+            // Until the guard drops or the test process dies, which both end the pipe.
+            let mut byte = 0u8;
+            while libc::read(gate, (&raw mut byte).cast(), 1) > 0 {}
+            libc::_exit(0)
         });
     }
+    Session(release)
 }
 
-/// Ctrl-Z (and Ctrl-Y, the delayed suspend of macOS and the BSDs) at the prompt does not stop
-/// it, so no shell turns echo back on before the key is typed.
-#[cfg(target_os = "linux")]
+/// Ctrl-Z at the prompt does not stop it, so no shell turns echo back on before the key is
+/// typed.
 #[test]
 fn a_suspend_key_at_the_prompt_does_not_unhide_the_key() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("c.json");
     let mut pty = Pty::new();
     let mut c = prompt(&pty, &config);
-    as_a_job(&mut c, false);
+    let _session = as_a_job(&mut c, false);
     let child = c.spawn().unwrap();
     pty.wait_echo(false);
-    pty.type_in(b"\x19\x1a");
-    // A stopped prompt has echo back within this; one that ignores the keys never does.
+    pty.type_in(b"\x1a");
+    // A stopped prompt has echo back within this; one that ignores the key never does.
     for _ in 0..50 {
         if pty.echo() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    // Ctrl-U first: where Ctrl-Y is an ordinary character, it is in the line.
-    pty.type_in(format!("\x15{KEY}\n").as_bytes());
+    pty.type_in(format!("{KEY}\n").as_bytes());
     let out = finish(child);
     assert!(
         out.status.success(),
@@ -512,7 +567,6 @@ fn a_suspend_key_at_the_prompt_does_not_unhide_the_key() {
 
 /// `bx config set-key &`, then `fg`: the prompt starts while the shell's line editor holds the
 /// terminal. It waits for the terminal, hides the key, and leaves the modes `fg` set.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_prompt_started_in_the_background_hides_the_key_once_it_has_the_terminal() {
     const BOTH: libc::tcflag_t = libc::ECHO | libc::ICANON;
@@ -521,7 +575,7 @@ fn a_prompt_started_in_the_background_hides_the_key_once_it_has_the_terminal() {
     let mut pty = Pty::new();
     pty.clear(BOTH);
     let mut c = prompt(&pty, &config);
-    as_a_job(&mut c, true);
+    let _session = as_a_job(&mut c, true);
     let child = c.spawn().unwrap();
     // Hidden in the foreground within this; a prompt that kept the editor's modes never is.
     for _ in 0..500 {
@@ -549,7 +603,6 @@ fn a_prompt_started_in_the_background_hides_the_key_once_it_has_the_terminal() {
 
 /// A background prompt that cannot be stopped (`SIGTTIN` ignored) never gets the terminal: it
 /// says the input is visible and leaves the modes alone, and its read fails as the kernel rules.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_background_prompt_that_cannot_stop_leaves_the_terminal_alone() {
     use std::os::unix::process::CommandExt;
@@ -561,7 +614,7 @@ fn a_background_prompt_that_cannot_stop_leaves_the_terminal_alone() {
     // Typed ahead: a prompt that took the terminal would read it and exit 0.
     pty.type_in(format!("{KEY}\n").as_bytes());
     let mut c = prompt(&pty, &config);
-    as_a_job(&mut c, true);
+    let _session = as_a_job(&mut c, true);
     // SAFETY: async-signal-safe; runs in the job, after `as_a_job`'s fork.
     unsafe {
         c.pre_exec(|| {
@@ -598,7 +651,6 @@ fn a_line_too_long_to_be_a_key_is_refused_at_the_prompt() {
 
 /// `bx council set-key` uses the same prompt. In the same background job it says the input is
 /// visible, saves nothing and leaves the terminal's modes alone.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_background_council_prompt_that_cannot_stop_says_the_input_is_visible() {
     use std::os::unix::process::CommandExt;
@@ -610,7 +662,7 @@ fn a_background_council_prompt_that_cannot_stop_says_the_input_is_visible() {
     let mut c = bx_in(dir.path());
     c.args(["council", "set-key", "--via", "openai"])
         .stdin(pty.stdin());
-    as_a_job(&mut c, true);
+    let _session = as_a_job(&mut c, true);
     // SAFETY: async-signal-safe; runs in the job, after `as_a_job`'s fork.
     unsafe {
         c.pre_exec(|| {

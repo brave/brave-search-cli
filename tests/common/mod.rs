@@ -275,27 +275,29 @@ impl Pty {
         Stdio::from(self.probe.try_clone().unwrap())
     }
 
+    #[track_caller]
     pub fn type_in(&mut self, bytes: &[u8]) {
         std::io::Write::write_all(&mut self.master, bytes).unwrap();
     }
 
+    #[track_caller]
     fn modes(&self) -> libc::termios {
         use std::os::fd::AsRawFd;
         // SAFETY: all-zero is a valid `termios`; musl leaves some fields unwritten.
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            unsafe { libc::tcgetattr(self.probe.as_raw_fd(), &mut t) },
-            0
-        );
+        let rc = unsafe { libc::tcgetattr(self.probe.as_raw_fd(), &mut t) };
+        assert_eq!(rc, 0, "tcgetattr: {}", std::io::Error::last_os_error());
         t
     }
 
     /// The local modes: `ECHO`, `ICANON` and the rest.
+    #[track_caller]
     pub fn lflag(&self) -> libc::tcflag_t {
         self.modes().c_lflag
     }
 
     /// Turns local modes off, as a shell's line editor does.
+    #[track_caller]
     pub fn clear(&self, lflag: libc::tcflag_t) {
         use std::os::fd::AsRawFd;
         let mut t = self.modes();
@@ -305,6 +307,7 @@ impl Pty {
         assert_eq!(rc, 0);
     }
 
+    #[track_caller]
     pub fn echo(&self) -> bool {
         self.lflag() & libc::ECHO != 0
     }
