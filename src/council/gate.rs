@@ -224,7 +224,6 @@ pub fn evaluate(e: &Report, floor: Floor) -> Outcome {
     }
     let published = e.text.trim();
     if published.is_empty() {
-        // `NoAnswer` carries the action "retry", and the message names `--max-steps`.
         if e.terminated_by == "max_steps" {
             return rejected(
                 Reason::NoAnswer,

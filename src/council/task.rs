@@ -102,8 +102,7 @@ pub fn headings(body: &str) -> impl Iterator<Item = &str> {
 
 // ── Built-ins ────────────────────────────────────────────────────────
 //
-// Every body is its instruction, `evidence!`, `layout!`, its headings, then the subject. The
-// delivery check reads the headings from the body.
+// The delivery check reads each body's headings.
 
 /// The evidence rules of every task. The system text says whether the search tool is attached.
 /// `$or_input` is empty for `fact-check`, where the input is what is checked and quoting it is

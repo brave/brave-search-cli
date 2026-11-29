@@ -170,9 +170,9 @@ pub fn transport_for<'a>(
         Some(list) => list.iter().any(|d| d == name),
     };
     let forced = slug.starts_with("direct:");
-    match bare.trim_start_matches('~').split('/').next() {
-        Some("anthropic") if forced || direct("anthropic") => Ok((&wire::ANTHROPIC, bare)),
-        Some("openai") if forced || direct("openai") => Ok((&wire::OPENAI, bare)),
+    match bare.trim_start_matches('~').split_once('/') {
+        Some(("anthropic", _)) if forced || direct("anthropic") => Ok((&wire::ANTHROPIC, bare)),
+        Some(("openai", _)) if forced || direct("openai") => Ok((&wire::OPENAI, bare)),
         _ if forced => Err(format!(
             "`{}` has no direct provider (anthropic/ and openai/ models have one); remove \
              `direct:` to use OpenRouter",
@@ -897,9 +897,9 @@ pub fn rate_of(c: &cfg::Council, w: &wire::Wire, bare: &str) -> Option<cfg::Rate
     cfg::rate_for(c, bare)
 }
 
-/// A high estimate of the run's cost, and the number of members with no rate, which add nothing
-/// to it. It assumes every member uses every round at `cap`, on every attempt. The output part
-/// is an upper bound. The input part assumes four bytes per token and one search result per
+/// A high estimate of the run's cost, and the number of members with no rate, whose model cost
+/// it leaves out. It assumes every member uses every round at `cap`, on every attempt. The output
+/// part is an upper bound. The input part assumes four bytes per token and one search result per
 /// round, and a run can exceed it.
 pub fn worst_case(c: &cfg::Council, plan: &[Route], t: &task::Task, brief: &str) -> (f64, usize) {
     let steps = f64::from(t.steps());

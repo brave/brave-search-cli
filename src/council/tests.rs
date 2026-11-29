@@ -6636,6 +6636,18 @@ fn a_bare_url_is_not_evidence() {
     assert!(matches!(found, search::Found::Empty), "{}", found.render());
 }
 
+/// A title of stripped characters only is no title.
+#[test]
+fn a_url_whose_title_is_only_stripped_characters_is_not_evidence() {
+    for title in ["\u{200b}", "\u{1}"] {
+        let body = json!({"grounding": {"generic": [
+            {"url": "https://x.test/bare", "title": title, "snippets": [""]}]}})
+        .to_string();
+        let found = search::render(&Resp::new(200, body.as_bytes(), &[]));
+        assert!(matches!(found, search::Found::Empty), "{}", found.render());
+    }
+}
+
 #[test]
 fn an_output_item_this_crate_does_not_read_is_skipped_not_misread() {
     let body = json!({"status": "completed", "id": "r1", "output": [

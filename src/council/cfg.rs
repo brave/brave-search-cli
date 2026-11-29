@@ -355,7 +355,7 @@ pub fn check_base_url(w: &super::wire::Wire, url: &str) -> Result<String, String
         return Ok(url.to_string());
     }
     if let Some(rest) = url.strip_prefix("http://") {
-        let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
         // Userinfo hides the host (`http://127.0.0.1@evil.com` is evil.com). After a `?` or `#`,
         // the API path appended to the base would be read as query or fragment. ureq refuses a
         // space or a control character, and would do so on every member's request.

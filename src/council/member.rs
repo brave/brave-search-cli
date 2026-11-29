@@ -43,7 +43,7 @@ pub struct Report {
     pub max_tokens_reached: u32,
     /// Failed writes of this member's files, added to the run's `log_write_errors`.
     pub write_errors: u32,
-    // The next three flags describe the text in hand and are set again whenever it changes.
+    // The next three flags describe the text in hand.
     /// Whether the text in hand was cut off at the output limit or the context window.
     pub draft_truncated: bool,
     /// Whether the text in hand came from a response that failed or was refused. It is kept on
@@ -334,9 +334,7 @@ impl Member<'_> {
     /// Ends the member at one of our limits. A finished draft that clears `floor` is still
     /// delivered. `terminated_by` names the limit in both cases.
     fn stop(&self, r: &mut Report, by: &'static str, finish: &'static str) {
-        let publishable = !(r.draft_truncated || r.draft_provisional || r.draft_reasoning_only)
-            && self.floor.cleared(&r.text);
-        if publishable {
+        if self.deliverable(r) {
             self.publish(r);
         } else {
             r.finish = finish;
@@ -358,14 +356,20 @@ impl Member<'_> {
         }
     }
 
-    /// Ends the member after a response hit a limit that cannot be raised. A finished text in
-    /// hand, from an earlier round, is the reply. Without one the member ends truncated.
+    /// Ends the member after a response hit a limit that cannot be raised. A finished reply in
+    /// hand that clears `floor` is delivered. Without one the member ends truncated.
     fn at_ceiling(&self, r: &mut Report, terminated_by: &'static str) {
-        if r.draft_truncated || r.draft_provisional || r.text.is_empty() {
-            (r.truncated, r.terminated_by, r.finish) = (true, terminated_by, "length");
-        } else {
+        if self.deliverable(r) {
             self.publish(r);
+        } else {
+            (r.truncated, r.terminated_by, r.finish) = (true, terminated_by, "length");
         }
+    }
+
+    /// Whether the text in hand is a finished reply that clears `floor`.
+    fn deliverable(&self, r: &Report) -> bool {
+        !(r.draft_truncated || r.draft_provisional || r.draft_reasoning_only)
+            && self.floor.cleared(&r.text)
     }
 
     /// Sets the fields `gate::evaluate` reads from the flags on the text in hand. `answered` is
@@ -637,7 +641,6 @@ impl Member<'_> {
     /// `--max-usd`. The cost is the reported price, or else one computed from the member's rate,
     /// as in `run::price`. Called for retried responses too.
     fn account(&self, r: &mut Report, t: &Turn, ceiling: u64) {
-        // Output is bounded by its limit times `PARALLEL_LEGS`, input by the conversation's bytes.
         let u = t
             .usage
             .clamp_completion(self.params.max_tokens)

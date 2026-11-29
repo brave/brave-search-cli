@@ -9828,16 +9828,16 @@ fn bound_not_listening() -> (std::os::fd::OwnedFd, u16) {
     }
 }
 
-/// A dial that never reached Brave cost nothing, so it is retried. Brave refuses connections
-/// until the search was asked for and `REFUSING` has passed, and the search that then lands
-/// must come a retry wait later.
+/// A dial that never reached Brave cost nothing, so it is retried. Brave refuses connections for
+/// `REFUSING` after the search was asked for, so the search succeeds only through a retry.
 #[test]
 fn a_search_that_never_reached_brave_is_retried_once_the_dial_recovers() {
     use std::os::fd::AsRawFd;
-    use std::time::{Duration, Instant};
-    // A refused dial leaves nothing to observe, so the refusing window is timed: far longer
-    // than the dial takes, and shorter than the one-second retry wait.
-    const REFUSING: Duration = Duration::from_millis(300);
+    use std::time::Duration;
+    // A refused dial leaves nothing to observe, so the refusing window is timed. It outlasts a
+    // slow first dial, and ends before the last of the three dials, which are each a second or
+    // more apart.
+    const REFUSING: Duration = Duration::from_secs(1);
     let (asked_tx, asked_rx) = std::sync::mpsc::channel();
     let asked_tx = Mutex::new(asked_tx);
     let (port, _) = serve(mock(move |body| {
@@ -9849,7 +9849,6 @@ fn a_search_that_never_reached_brave_is_retried_once_the_dial_recovers() {
         }
     }));
     let (brave, brave_port) = bound_not_listening();
-    let (landed_tx, landed_rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         if asked_rx.recv_timeout(Duration::from_secs(60)).is_err() {
             return;
@@ -9857,10 +9856,8 @@ fn a_search_that_never_reached_brave_is_retried_once_the_dial_recovers() {
         thread::sleep(REFUSING);
         // SAFETY: `brave` is a bound socket owned by this thread.
         assert_eq!(unsafe { libc::listen(brave.as_raw_fd(), 16) }, 0);
-        let opened = Instant::now();
         let listener = TcpListener::from(brave);
         for mut sock in listener.incoming().flatten() {
-            landed_tx.send(opened.elapsed()).ok();
             if read_request(&mut sock).is_some() {
                 let (_, hit) = search_hit();
                 let _ = sock.write_all(
@@ -9885,11 +9882,6 @@ fn a_search_that_never_reached_brave_is_retried_once_the_dial_recovers() {
         .bounded_output();
     let m: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(m["members"][0]["brave"]["grounded"], 1, "{m}");
-    let waited = landed_rx.try_recv().expect("no search landed");
-    assert!(
-        waited >= Duration::from_secs(1) - REFUSING - Duration::from_millis(100),
-        "the search landed {waited:?} after Brave came up: the first dial, so nothing was retried"
-    );
 }
 
 /// A rate limit that never lifts costs three requests and one marker, never more.
@@ -11435,6 +11427,57 @@ fn a_ceiling_reached_with_nothing_in_hand_still_reports_the_ceiling() {
             .contains("context window"),
         "{x}"
     );
+}
+
+/// A short text, and reasoning that clears the floor, each in hand when a later response is cut
+/// off at the highest output limit.
+#[test]
+fn a_ceiling_reached_with_no_deliverable_reply_in_hand_reports_the_ceiling() {
+    for (arm, msg) in [
+        ("short", serde_json::json!({"content": "Let me search."})),
+        (
+            "reasoning",
+            serde_json::json!({"reasoning": "thinking. ".repeat(60)}),
+        ),
+    ] {
+        let (port, _) = serve(mock(move |body| {
+            let (finish, mut msg) = if answered(body) {
+                ("length", serde_json::json!({"content": ""}))
+            } else {
+                ("tool_calls", msg.clone())
+            };
+            if finish == "tool_calls" {
+                msg["tool_calls"] = serde_json::json!([{"id": "c1", "function": {
+                    "name": "search", "arguments": "{\"query\":\"q\"}"}}]);
+            }
+            (
+                200,
+                serde_json::json!({
+                    "model": "test/model",
+                    "choices": [{"finish_reason": finish, "message": msg}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 50, "cost": 0.01}
+                })
+                .to_string(),
+            )
+        }));
+        let r = council(
+            port,
+            &[
+                "-m",
+                "a/one,b/two",
+                "--progress",
+                "false",
+                "--max-tokens",
+                "128000",
+            ],
+        );
+        let m = r.manifest();
+        let x = &m["members"][0];
+        assert_eq!(x["terminated_by"], "truncated_at_cap", "{arm}: {m}");
+        assert_eq!(x["reason"], "truncated", "{arm}: {m}");
+        assert_eq!(x["finish_reason"], "length", "{arm}: {m}");
+        assert_ne!(x["status"], "delivered", "{arm}: {m}");
+    }
 }
 
 /// A discarded turn of thinking stays a scratchpad, so the shorter real reply after it publishes.

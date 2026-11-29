@@ -546,7 +546,7 @@ pub struct Stats {
 }
 
 /// Nearest rank, so every figure is a cost some run had. The rank is `ceil(p·n)` in integer
-/// arithmetic, which a float cast can get one high. `total_cmp` sorts a NaN without a panic.
+/// arithmetic, which a float cast can get one high.
 fn stats(v: &mut [f64]) -> Option<Stats> {
     // With fewer than three samples, p50 is the minimum or the maximum.
     let n = v.len();
@@ -554,7 +554,7 @@ fn stats(v: &mut [f64]) -> Option<Stats> {
         return None;
     }
     v.sort_unstable_by(f64::total_cmp);
-    let at = |num: usize, den: usize| v[(num * n).div_ceil(den).max(1) - 1];
+    let at = |num: usize, den: usize| v[(num * n).div_ceil(den) - 1];
     Some(Stats {
         n,
         p50: at(1, 2),

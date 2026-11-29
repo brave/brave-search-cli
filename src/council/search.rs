@@ -316,7 +316,7 @@ pub(super) fn render(r: &Resp) -> Found {
         } else {
             ""
         };
-        let title = item["title"].as_str().unwrap_or_default();
+        let title = neutralise(item["title"].as_str().unwrap_or_default());
         let snippets: Vec<String> = item["snippets"]
             .as_array()
             .into_iter()
@@ -331,15 +331,14 @@ pub(super) fn render(r: &Resp) -> Found {
             continue;
         }
         // Each field has its own limit, because the first entry skips the running total.
-        let cite = |s: &str, max| truncate(&neutralise(s), max);
         let entry = build_json_body(&[
             (
                 "url",
-                (!url.is_empty()).then(|| cite(url, MAX_URL_CHARS).into()),
+                (!url.is_empty()).then(|| truncate(&neutralise(url), MAX_URL_CHARS).into()),
             ),
             (
                 "title",
-                (!title.is_empty()).then(|| cite(title, MAX_TITLE_CHARS).into()),
+                (!title.is_empty()).then(|| truncate(&title, MAX_TITLE_CHARS).into()),
             ),
             ("date", iso_day(&sources[raw_url]["age"]).map(Into::into)),
             (

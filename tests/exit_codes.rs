@@ -319,14 +319,15 @@ fn bx_behind(env: &[(&str, &str)], args: &[&str]) -> Output {
 #[test]
 fn a_socks_proxy_in_the_environment_is_a_usage_error() {
     const SOCKS: &str = "socks5h://user:hunter2@127.0.0.1:1";
-    let out = bx_behind(&[("https_proxy", SOCKS)], &["web", "q"]);
+    // Upper case, because Windows reports a variable under the first spelling bx looks up.
+    let out = bx_behind(&[("HTTPS_PROXY", SOCKS)], &["web", "q"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(out.stdout.is_empty());
     assert_eq!(
         stderr,
-        "error: https_proxy names a SOCKS proxy, and SOCKS proxies are not supported; unset \
-         https_proxy\n"
+        "error: HTTPS_PROXY names a SOCKS proxy, and SOCKS proxies are not supported; unset \
+         HTTPS_PROXY\n"
     );
 
     // A loopback base URL never uses the environment's proxy: the request is made.

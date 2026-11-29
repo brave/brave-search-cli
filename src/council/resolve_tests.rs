@@ -417,6 +417,23 @@ fn direct_on_a_vendor_with_no_direct_provider_is_refused() {
     assert_eq!(names, ["openai", "anthropic"]);
 }
 
+/// `anthropic` and `openai` with no `/` name no model of a direct provider.
+#[test]
+fn a_provider_name_with_no_slash_is_not_routed_direct() {
+    let c = cfg::Council {
+        direct: Some(vec!["anthropic".into(), "openai".into()]),
+        ..cfg::Council::default()
+    };
+    for word in ["anthropic", "openai", "~anthropic"] {
+        let (w, bare) = transport_for(&c, word, None).ok().unwrap();
+        assert_eq!((w.name, bare), ("openrouter", word));
+        let e = transport_for(&c, &format!("direct:{word}"), None)
+            .err()
+            .unwrap();
+        assert!(e.contains("has no direct provider"), "{e}");
+    }
+}
+
 /// `prune` removes a whole run directory of the state root, so `--out` below one is refused,
 /// through a link too. The run directory itself and the root's other directories are accepted.
 #[test]

@@ -892,8 +892,7 @@ fn inject_default_subcommand() -> Vec<String> {
     inject_default_subcommand_impl(args)
 }
 
-/// The global flags that take a value. `inject_default_subcommand_impl` and `walk` share the
-/// list.
+/// The global flags that take a value.
 const VALUE_FLAGS: &[&str] = &[
     "--api-key",
     "--base-url",
@@ -936,8 +935,7 @@ fn inject_default_subcommand_impl(mut args: Vec<String>) -> Vec<String> {
     args // no positional found (e.g. `bx --help`)
 }
 
-/// The argv tokens before `--`, without the binary name and without the values of
-/// `VALUE_FLAGS`. `subcommand_in` and `format_in` both read it.
+/// The argv tokens before `--`, without the binary name and without the values of `VALUE_FLAGS`.
 fn walk(args: &[String]) -> impl Iterator<Item = &str> {
     let mut value = false;
     args.iter()

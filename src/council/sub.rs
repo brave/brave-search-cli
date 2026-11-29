@@ -316,7 +316,7 @@ fn member_row(path: Option<&std::path::Path>, m: &serde_json::Value) -> serde_js
         (
             "partial",
             // A `.md` is a draft too while its first line is the `DRAFT` header.
-            path.filter(|p| is_partial(p) || body.as_deref().is_some_and(super::output::is_draft))
+            path.filter(|p| is_partial(p) || body.as_deref().is_some_and(output::is_draft))
                 .map(|_| true.into()),
         ),
         (
@@ -363,7 +363,7 @@ fn holds_reply(dir: &std::path::Path) -> bool {
 }
 
 /// True for any regular file with the `NN-` prefix, which includes a temp file `write_private`
-/// kept, and for an entry whose type cannot be read. `member_files` is stricter.
+/// kept, and for an entry whose type cannot be read.
 fn paid_entry(kind: std::io::Result<std::fs::FileType>, name: &[u8]) -> bool {
     kind.map_or(true, |t| t.is_file() && seat_named(name))
 }
@@ -519,7 +519,7 @@ fn score(a: &CouncilArgs, useful: bool) -> Result<i32, String> {
 fn run_ids(root: &std::path::Path) -> Vec<String> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
-        // A missing root means no runs yet. Any other error gets a warning.
+        // A missing root means no runs yet.
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {
                 note!("warning: {}: {e}", root.display());
@@ -677,10 +677,6 @@ fn prune(a: &CouncilArgs) -> Result<i32, String> {
     let mut kept: Vec<(String, u64)> = Vec::new();
     // `lstat`, so a planted link cannot make a run look old or finished.
     let regular = |p: std::path::PathBuf| std::fs::symlink_metadata(p).ok().filter(|m| m.is_file());
-    // Called after the lock step below, when no run is writing. An unfinished run is kept only
-    // if it holds a billed reply.
-    let keeps_paid_output =
-        |dir: &std::path::Path| regular(dir.join("manifest.json")).is_none() && holds_reply(dir);
     for id in run_ids(&root) {
         let dir = root.join(&id);
         // A run's age is that of `brief.md`, written once before the first request, else the
@@ -739,7 +735,8 @@ fn prune(a: &CouncilArgs) -> Result<i32, String> {
         if regular(dir.join("brief.md")).is_some_and(|m| !aged(m)) {
             continue;
         }
-        if keeps_paid_output(&dir) {
+        // An unfinished run is kept only if it holds a billed reply.
+        if regular(dir.join("manifest.json")).is_none() && holds_reply(&dir) {
             kept.push((id, bytes));
             continue;
         }
@@ -899,10 +896,8 @@ fn writer_alive(lock: &std::path::Path) -> bool {
 /// The names in a run directory, one level deep, so a failed removal can say what is gone. They
 /// stay `OsString`, so a non-UTF-8 name can be looked up again.
 fn entry_names(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
-    std::fs::read_dir(dir).map_or_else(
-        |_| Vec::new(),
-        |es| es.flatten().map(|e| e.file_name()).collect(),
-    )
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.map(|e| e.file_name()).collect()
 }
 
 /// Which of `before` no longer exists, as warning text: sanitized and bounded, since the names are
@@ -1180,10 +1175,7 @@ fn doctor(a: &CouncilArgs, brave_key: &str) -> Result<i32, String> {
         .as_ref()
         .map_err(String::clone)
         .and_then(|s| Ok(s.iter().zip(routes(&c, s, via)?)));
-    let (routed, panel_error) = match routed {
-        Ok(r) => (Some(r), None),
-        Err(e) => (None, Some(e)),
-    };
+    let panel_error = routed.as_ref().err().cloned();
     for (slug, (w, bare)) in routed.into_iter().flatten() {
         // The rate a run would use: none through OpenRouter, else looked up by `bare`.
         let (w, rate) = (w.name, rate_of(&c, w, bare));
