@@ -306,6 +306,9 @@ BRAVE_SEARCH_BASE_URL=http://127.0.0.1:8080/brave bx "your query"
 The proxy receives requests at the configured base URL (e.g. `http://127.0.0.1:8080/brave/res/v1/web/search?q=...`) and can inject the `X-Subscription-Token` header before forwarding to `api.search.brave.com`. Since `bx` still requires an API key, set a placeholder: `BRAVE_SEARCH_API_KEY=unused`.
 
 Only loopback addresses are allowed for `http://` URLs — non-loopback IPs and arbitrary hostnames are rejected. The `localhost` hostname is resolved at startup and rewritten to a literal IP to prevent DNS rebinding.
+`bx` connects to a loopback base URL directly and ignores `ALL_PROXY`, `HTTPS_PROXY` and `HTTP_PROXY` for it. For an `https://` base URL, `bx` exits 2 when the proxy variable in use names a SOCKS proxy, which `bx` does not support. In a proxy URL's user or password, write a literal `%` as `%25`.
+
+To send `http://` requests through a proxy on the same machine (for example in a sandbox with no other route out), set `BX_LOOPBACK_PROXY=http://127.0.0.1:<port>`. The proxy receives the API key, so `bx` accepts only a loopback address.
 
 ## Commands
 
@@ -322,7 +325,7 @@ Only loopback addresses are allowed for `http://` URLs — non-loopback IPs and 
 | `spellcheck` | Spell-check a query | `.results[0].query` |
 | `pois` | POI details by ID | (use IDs from `places`) |
 | `descriptions` | AI-generated POI descriptions | `.results[].description` |
-| `council` | **Multi-model review** — several frontier models research one subject in parallel ([details](#council)) | `.quorum.delivered`, `.members[]` → `{model, status, action, file}` |
+| `council` | **Collective intelligence**: frontier AI models research one subject in parallel, each grounded in live Brave Search ([details](#council)) | `.quorum.delivered`, `.members[]` → `{model, status, action, file}` |
 | `config` | Manage configuration | `set-key`, `show-key`, `show`, `path` |
 
 ## Usage Examples
@@ -422,141 +425,146 @@ cat request.json | bx answers -
 
 ## Council
 
-`bx council` sends one plan, diff or question to several frontier models at once. Each has
-live search over Brave's independent index and none sees another's reply, so you get
-independent, sourced critiques instead of one model's recall. Nothing is lost quietly: a member
-that fails is named with its reason and whether a retry would help, every reply you paid for is
-written to disk, and `manifest.json` tells an agent what to do next.
+`bx council` puts the collective intelligence of frontier AI models, or any other model
+available through Anthropic, OpenAI or OpenRouter, to work on one subject, and grounds every
+one of them in the live Web through full access to Brave Search's independent index. You get
+several researched replies side by side, each written without sight of the others.
 
-Use it on a change you are about to ship or run unattended, a plan worth attacking before it
-is built, or a question where one model's answer is not evidence.
+Use it to research a topic, review a plan or a change, weigh a decision, check a claim, or
+generate ideas. Members read your subject and search; they cannot open your files or run code.
 
-### Quick Start
-
-```bash
-bx council doctor                  # keys, endpoints, panels, pricing, paths; free, no network
-bx council @design.md --dry-run    # the plan and what your past runs cost; spends nothing
-bx council @design.md              # run it: a few dollars and up to 15 minutes by default
-```
-
-`OPENROUTER_API_KEY` reaches every model. The default panel also calls Anthropic directly, so
-it needs `ANTHROPIC_API_KEY` unless you pass `--via openrouter`. Members search with your Brave
-key (`bx config set-key`); `--tools none` runs without search and without that key.
-`bx council set-key` saves inference keys to `council.json`.
-
-A run blocks until its last member finishes, which is longer than most agent shells wait.
-Name it, background it, and poll; `--out` takes a new or empty directory:
+### First Run
 
 ```bash
-bx council @design.md --out review-1 >review-1.json 2>review-1.log &
-bx council status review-1         # phase, done, total
-git diff main | bx council - --task code-review   # review a change from stdin
+bx council set-key                                    # saves your provider keys
+bx council doctor                                     # keys, panels, prices, paths; no request
+bx council @design.md --task design-review --dry-run  # prints the plan; calls no model
+bx council @design.md --task design-review
+git diff main | bx council - --task code-review
+bx council "Is HTTP/3 on by default in curl?"         # the default task, ask
 ```
+
+The default panel, `@default`, needs the OpenRouter and Anthropic keys; `-m @fast` and
+`--via openrouter` need only the OpenRouter key. With that key alone, pass `--via openrouter`
+to `doctor` too, or it reports the Anthropic key as missing. `set-key` needs a terminal unless
+`--via` names one provider. `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`
+override saved keys. Members search with your Brave Search API key (`bx config set-key`);
+`--tools none` runs without search and without that key.
+
+To poll a run in the background, name its directory with `--out`:
+
+```bash
+bx council @design.md --task design-review --out review-1 >review-1.json 2>review-1.log &
+bx council status review-1    # JSON: phase, done, total
+```
+
+`phase` is `running`, then `ok` (at least `--min-quorum` members delivered), `partial` (fewer)
+or `failed` (none). `stalled` means the run's process is gone; `incomplete` and `unknown` mean
+its files cannot be read. `--out` refuses a directory that holds a run, your home directory,
+and a path inside `.git`. Use a directory only you can write.
 
 ### Writing the Subject
 
-Pass a file (`@design.md`), stdin (`-`), or a quoted sentence; anything longer than a line
-belongs in a file or on stdin (1 MiB limit). Each member is billed for the subject on every
-round it takes, so its size drives the bill: send what the question needs, not the
-repository. The models see only that text — search is their one tool, so they cannot open
-your files or run your tests.
-
-One scoped question per council, in this order: what this is and what it costs to be wrong;
-the material; what is out of scope or already decided; then a numbered list of asks. Split a
-large review across several councils rather than sending one giant paste.
+Pass a file (`@design.md`), stdin (`-`) or quoted text; a file or stdin can hold up to 1 MiB.
+For a review, include the text under review, what it is for, what is already decided, and your
+questions. Every request a member makes carries the subject, so a long subject costs more.
 
 ### Reading the Results
 
-The run directory is named on stderr as the run starts. Start at `index.md`, where a failed
-member is struck through with its reason. Beside it:
+A run names its directory on stderr when it starts. It holds:
 
-| File | Holds |
-|------|-------|
-| `NN-<model>.md` | One member's reply; a rejected one too, headed `REJECTED` with the reason |
-| `NN-<model>.md.partial` | Paid text that was never published, kept rather than discarded |
+| File | Content |
+|------|---------|
+| `index.md` | One line per member: delivered, or rejected with the reason |
+| `NN-<model>.md` | One member's reply; a draft under a `DRAFT` header while the member runs. A rejected reply is kept under a `REJECTED` header |
+| `NN-<model>.md.partial` | Text a member wrote that its `.md` file does not contain; `members[].draft_file` names it |
 | `manifest.json` | The run as JSON, also printed on stdout |
-| `sources.json` | Every URL each member was shown |
+| `sources.json` | The URLs search returned to each member |
 
-In the manifest, read `quorum.delivered`, `members[].action` (`retry` or `none`) and `hint`,
-which gives the `-m` that re-runs only the members worth retrying. Exit 0 means at least
-`--min-quorum` members delivered, and the default is 1, so check `quorum.delivered` or raise
-`--min-quorum`.
+In the manifest, read `quorum.delivered`, each member's `status` and `action` (`retry` or
+`none`), and `hint`, which gives the `-m` list to retry.
 
-Delivered means a reply passed the delivery gate, not that it is right. Treat each finding like
-a stranger's bug report and reproduce it before you act; two members agreeing is a filter, not
-proof. After fixing, run `--task second-pass` over the fixes and the first round's findings.
-`bx council findings [run]` prints a run as JSON split on its headings; `bx council ls` lists
-the 20 newest runs.
+A reply is delivered when the model finished it and it is at least 400 characters long, or
+shorter with text under every heading the task asks for. Delivered does not mean correct.
+Check a finding before you act on it, even one that several members report. `bx council ls`
+lists the newest runs, `findings [RUN]` prints each reply split by heading, and `useful-yes
+[RUN]` or `useful-no [RUN]` records your verdict. All print JSON, or text with `--format text`.
 
 ### Cost and Time
 
-- `--dry-run` prints the plan and, once a panel has three past runs, `observed`: what those
-  runs were charged for inference. Size `--max-usd` above its max. `worst_usd` beside it covers
-  only members priced in advance; OpenRouter members' inference is not in it.
-- `--max-usd` caps reported spend, Brave lookups included. It is checked between rounds, so
-  each running member can overshoot by one round, and a member it stops keeps what it wrote.
-  It refuses to start while a direct member has no rate; add one under `rates` in
-  `council.json`. `bx council doctor` shows how each member is priced.
-- `--max-seconds` is each member's clock: 900 by default, 2400 for `audit`. Members run in
-  parallel, so it bounds the run too unless you lower `--concurrency`. Raise it when you retry
-  a member it stopped.
-- `-m @fast` is a cheaper five-model panel that needs only `OPENROUTER_API_KEY` for inference.
-- `--max-searches` (default 15 per member) bounds Brave lookups, each a billed request.
-- `--effort`: lower it when a member spends its output on hidden reasoning; the run names this
-  flag when that happens.
+- `--max-usd` is the spending limit of a run ($10 by default): model usage plus searches, at
+  $0.005 each unless `council.json` sets `brave_price_per_call_usd`. `bx` checks it before
+  every request and every search, so a run can exceed it by one request or one search for
+  each member running at that moment. A member that the limit stops keeps what it wrote.
+- Anthropic and OpenAI report no price, so a member `bx` calls at either without OpenRouter
+  needs a rate. One is built in for `anthropic/claude-opus-5.5`; any other such member is
+  refused until `council.json` has its rate. An OpenRouter member stops with the reason
+  `unpriced_round` when a request reports no price.
+- `--dry-run` prints `cost.worst_usd`, a high estimate that leaves out the model usage of
+  OpenRouter members. After three runs of a task with these models it prints
+  `cost.observed`, what those runs were billed for model usage.
+- `--max-seconds` is each member's time limit (900, or 2400 for `audit`), and
+  `--max-searches` its search limit (default 15).
+- The HTTP client starts a thread for each connection, and a run aborts if the OS refuses one.
 
 ### Tasks and `council.json`
 
-`--task` picks the prompt by its exact name. Reviews, in lettered sections ending in a
-verdict: `design-review` (default), `code-review`, `audit` (every line, on a longer clock) and
-`second-pass` (grades your fixes). Answers built from sources: `decide`, `ask`, `fact-check`.
+`--task` takes a task by its exact name; without it a run uses `default_task` from
+`council.json`, else `ask`. The review tasks are `design-review`, `code-review`, `audit` (every
+line) and `second-pass`; the others are `ask`, `decide` and `fact-check`. `bx council tasks`
+describes each and prints the tasks directory.
 
-Any Markdown file in the tasks directory is a task named after the file, and one named like a
-built-in replaces it. Its frontmatter can pin the panel, effort, clock and search budget, so a
-task is a saved review rather than a prompt. `{doc}` marks where the subject goes; without it
-the subject is appended. `bx council tasks` names the directory and every frontmatter key:
+A Markdown file in that directory is a task named after the file, and one named like a
+built-in task replaces it. `{doc}` marks where the subject goes; without it the subject is
+appended. Its `## ` headings are the ones a short reply must have. Frontmatter is optional
+and takes `panel`, `effort`, `max_tokens`, `max_searches`, `max_steps`, `max_seconds`,
+`min_reply_chars`, `grounded`, `name` and `description`; a flag overrides the file.
 
 ```markdown
 ---
-description: rank detection signals by discrimination x durability
+description: ranks the options in a document by cost and by risk
 panel: opus,astra
 max_searches: 25
 max_seconds: 2400
 ---
-You are a threat-intelligence analyst. Rank the signals in {doc} by ...
+Rank the options in {doc} by cost and by risk, and give the reason for each rank.
 ```
 
-`council.json` holds your own panels (`-m @name`; one named `default` replaces `@default`),
-aliases, `default_task`, `max_usd`, `rates` for direct members, `direct` (which vendors bypass
-OpenRouter), and `providers`, which pins a model to named OpenRouter endpoints. `bx council
-doctor` prints its path; `--config` does not move it.
-
-```json
-{
-  "panels": { "mine": ["opus", "kimi", "z-ai/glm-5.3"] },
-  "default_task": "code-review",
-  "max_usd": 10
-}
-```
+`council.json` holds the provider keys and your settings; `bx council doctor` prints its path,
+and `--config` does not move it. `"panels": {"mine": ["opus", "kimi"]}` defines `-m @mine`, and
+a panel named `default` replaces `@default`. `"rates": {"openai/gpt-6.2-astra": [2.5, 15, 0.1]}`
+gives a direct member's rate: USD per million input tokens, per million output tokens and,
+optionally, the fraction of the input price that a cached token costs (example values).
+`direct` lists the providers `bx` calls without OpenRouter (default `["anthropic"]`). Other
+keys are `aliases`, `default_task`, `max_usd`, `zdr`, `providers` (the OpenRouter endpoints that
+may serve a model), `cache_min_tokens` (the shortest prompt sent with prompt caching), and
+`title` and `referer`, which are sent only when you set them.
 
 ### Privacy and Retention
 
-Your subject goes to every model provider on the panel. Members write search queries from it
-and send them to Brave, and what Brave returns goes back to the provider that asked.
-`--dry-run` states this egress before you spend. Send nothing those parties should not see.
+The prompt (the task and your subject) goes to every provider on the panel. With `@default`
+that is Anthropic, and OpenRouter for the OpenAI, Moonshot AI and Z.ai models; `bx council
+doctor` lists the exact models. Members write search queries from the prompt, `bx` sends them
+to the Brave Search API, and the results go back to the provider that asked.
 
-Zero data retention is requested by default; `"zdr": false` in `council.json` stops requesting
-it. What a transport can enforce differs, so `bx council doctor` prints it per transport,
-`--dry-run` per member before you spend, and each manifest records what applied under
-`members[].retention`. While it is on, an OpenRouter
-model with no zero-retention endpoint is refused before the run starts.
+`bx` asks for zero data retention (ZDR) where a provider's API lets a request do so, unless
+`council.json` has `"zdr": false`. The manifest records what was sent in `members[].retention`.
 
-Runs stay in the state directory (`doctor` prints it) until `bx council prune` removes those
-older than 30 days that finished or were abandoned before any reply; `--dry-run` lists them
-first, and a live run is skipped. `--out` directories and `history.jsonl` (one metadata line
-per member, no subject text) are never pruned. `--trace` also keeps each member's whole conversation. On Linux and macOS files are
-`0600`, in directories bx creates at `0700`; on Windows no ACL is set, so restrict the
-directory yourself.
+- On OpenRouter, `bx` sets `provider.zdr`, and OpenRouter routes the request only to endpoints
+  it lists as ZDR or as Safety Retention. A Safety Retention endpoint may keep prompts and
+  responses to prevent abuse. Set your OpenRouter account to "ZDR only" to exclude those.
+- To OpenAI, `bx` sends `store: false`. OpenAI's abuse-monitoring logs can still hold prompts
+  and responses for up to 30 days.
+- Anthropic's API has no per-request control. Your agreement with Anthropic decides what is
+  kept.
+
+Runs stay in the state directory until you run `bx council prune`. It removes runs that are
+over 30 days old and either finished or hold no reply; `prune --dry-run` lists them. It
+keeps newer runs, runs in progress, unfinished runs that hold a reply, `--out` directories and
+`history.jsonl` (one line per member, no subject text). With `--trace`, a run directory also
+holds each member's whole conversation. On Linux and macOS files have mode `0600`, in
+directories `bx` creates with `0700`. On Windows no ACL is set, so restrict the directory
+yourself.
 
 ## Exit Codes
 
@@ -568,17 +576,17 @@ directory yourself.
 | 3 | Auth/permission error (401/403) | Check API key or plan: `bx config show-key`; `council`: `bx council doctor` |
 | 4 | Rate limited (429) | Retry after delay |
 | 5 | Server/network error | Retry with backoff |
-| 6 | `council`: quorum missed for any other reason, a network outage included | Read `members[].action`; retry those marked `retry` |
-| 7 | `council`: quorum missed, and every failure was `--max-usd` | Raise the cap (`cost.max_usd`, `hint`) and re-run |
-| 8 | `council`: out of credit (402) | Top up the provider account |
+| 6 | `council`: quorum missed and no other code applies (a network failure, or mixed causes) | Read `members[].action`; retry the members marked `retry` |
+| 7 | `council`: quorum missed, and the spending limit stopped every rejected member | Raise `--max-usd` and run again |
+| 8 | `council`: a provider or the Brave Search API returned 402 (no credit) | Add credit to that account |
 | 127 | npm launcher could not start bx | Reinstall, or check platform support |
 
-`council` exits 0 once `--min-quorum` members deliver (default 1), whatever happened to the
-rest, so a run the cap cut short can still exit 0. When quorum is missed it exits 3, 4, 5 or 8
-if every failed member met the same kind of provider error, 7 if every failure was the cap,
-and 6 otherwise.
-Its free pre-flight checks can exit 3 (key rejected) or 8 (balance exhausted) before anything
-is sent.
+`council` exits 0 when at least `--min-quorum` members deliver (by default, more than half the
+panel), even if the spending limit stopped other members. When the quorum is missed and every
+rejected member has the same cause, the code names it: 3, 4, 5 or 8 for one kind of provider
+error, 3, 4 or 8 for searches refused with one Brave Search API status (401 or 403, 429, 402),
+and 7 for the spending limit. Otherwise the code is 6. The checks a run makes before it calls
+a model can exit 3 (key rejected) or 8 (no credit).
 
 ## Error Handling
 

@@ -1,5 +1,6 @@
-//! `council.json`, beside `config.json` (see [`path`]). Its own file: it holds three provider keys
-//! and is hand-edited, so a typo in it cannot cost `config.json`. Written private, never 0644.
+//! `council.json`, in the directory [`path`] names. It is a separate file from `config.json`
+//! because it is edited by hand and holds the provider keys: a typo in it cannot break
+//! `config.json`. [`save`] writes it with mode 0600.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -14,8 +15,8 @@ pub struct Council {
     pub anthropic_api_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub openai_api_key: Option<String>,
-    /// Vendors that bypass OpenRouter: absent means [`DEFAULT_DIRECT`], `[]` means none. Direct,
-    /// the price is knowable; through the router it depends on the endpoint picked.
+    /// The providers called directly. Absent means [`DEFAULT_DIRECT`]; `[]` means none. A direct
+    /// member's cost follows from its rate; through OpenRouter it depends on the endpoint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub direct: Option<Vec<String>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -24,7 +25,7 @@ pub struct Council {
     pub panels: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_task: Option<String>,
-    /// Read through [`zdr`], never directly: absent means on.
+    /// Read through [`zdr`], because absent means on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zdr: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -32,11 +33,11 @@ pub struct Council {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_usd: Option<f64>,
     /// `[input, output]` USD per million tokens, plus an optional cache-read multiplier on
-    /// input; keyed by resolved slug. Read through [`rate_for`].
+    /// input. Keyed by `Route::bare`. Read through [`rate_for`].
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub rates: BTreeMap<String, Vec<f64>>,
-    /// OpenRouter provider slugs a model may be served by, keyed by resolved slug; empty leaves
-    /// routing to the router. Endpoints for one slug differ in reliability, not only price.
+    /// The OpenRouter endpoints a model may be served by, keyed as `rates` is. With none listed,
+    /// OpenRouter chooses.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,25 +48,32 @@ pub struct Council {
     pub title: Option<String>,
 }
 
-/// Opaque, never derived: a derived `Debug` would print the keys.
+/// Written by hand, because a derived `Debug` would print the keys.
 impl std::fmt::Debug for Council {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Council { .. }")
     }
 }
 
-/// Which vendors bypass OpenRouter when `council.json` names none; one definition for
-/// `transport_for` and `doctor`.
+/// The task a run uses when neither `--task` nor `default_task` names one.
+const DEFAULT_TASK: &str = "ask";
+
+pub fn default_task(c: &Council) -> &str {
+    c.default_task.as_deref().unwrap_or(DEFAULT_TASK)
+}
+
+/// The providers called directly when `council.json` has no `direct`. `transport_for` and
+/// `doctor` share it.
 pub const DEFAULT_DIRECT: &[&str] = &["anthropic"];
 
-/// Zero data retention, on unless `"zdr": false`. Enforced per request only on OpenRouter; each
-/// wire's posture is its `Retention`, printed by `bx council doctor`.
+/// Whether zero data retention (ZDR) is requested: yes unless `"zdr": false`. What each
+/// provider's request then carries is its `Retention`, which `bx council doctor` prints.
 pub fn zdr(c: &Council) -> bool {
     c.zdr != Some(false)
 }
 
-/// Where `council.json` lives: the local config directory, never Windows' roaming `%APPDATA%`,
-/// which a domain login syncs to a server. It holds keys.
+/// `council.json` is in the local config directory. On Windows, `config.json`'s roaming
+/// `%APPDATA%` is synced to a server by a domain login, and this file holds keys.
 pub fn path() -> Option<PathBuf> {
     dirs::config_local_dir().map(|d| d.join("brave-search").join("council.json"))
 }
@@ -74,12 +82,13 @@ pub fn load(override_path: Option<&Path>) -> Result<Council, String> {
     let Some(p) = override_path.map(Path::to_path_buf).or_else(path) else {
         return Ok(Council::default());
     };
-    // Windows editors write a BOM; serde refuses one.
+    // Some Windows editors write a BOM, which serde refuses.
     match super::util::read_local(&p, super::util::MAX_LOCAL_FILE)
         .map(|s| s.trim_start_matches('\u{feff}').to_string())
     {
         Ok(s) if s.trim().is_empty() => Ok(Council::default()),
-        // Position, never `{e}`: serde quotes the offending value, which may be a pasted key.
+        // Only the position is printed. serde's message quotes the offending value, which may
+        // be a pasted key.
         Ok(s) => {
             let c = serde_json::from_str(&s).map_err(|e| {
                 format!(
@@ -100,7 +109,8 @@ pub fn load(override_path: Option<&Path>) -> Result<Council, String> {
     }
 }
 
-/// Values serde accepts that would silently reroute or uncap a run.
+/// Refuses values serde accepts that no run can use, or that would change a run's routing or
+/// leave part of its cost outside the spending limit.
 fn check(c: &Council) -> Result<(), String> {
     let direct: Vec<&str> = super::wire::TABLE
         .iter()
@@ -114,21 +124,58 @@ fn check(c: &Council) -> Result<(), String> {
         .find(|d| !direct.contains(&d.as_str()))
     {
         return Err(format!(
-            "direct: unknown vendor \"{}\" (one of: {})",
+            "direct: unknown provider \"{}\" (one of: {})",
             super::util::truncate(&super::util::sanitize(d), 40),
             direct.join(", ")
         ));
     }
-    // Unpriced Brave calls are never charged against `--max-usd`.
+    if let Some(why) = c.max_usd.and_then(bad_max_usd) {
+        return Err(format!("max_usd {why}"));
+    }
+    // Both are sent as header values.
+    for (name, v) in [("referer", &c.referer), ("title", &c.title)] {
+        if v.iter().flat_map(|v| v.chars()).any(char::is_control) {
+            return Err(format!("{name} contains a control character"));
+        }
+    }
+    // A search with no price does not count toward the spending limit.
     if c.brave_price_per_call_usd
-        .is_some_and(|v| publishable_usd(v).is_none())
+        .is_some_and(|v| publishable_usd(v).is_none_or(|v| v > MAX_RATE_USD))
     {
-        return Err("brave_price_per_call_usd must be a non-negative USD amount".into());
+        return Err(format!(
+            "brave_price_per_call_usd must be a USD amount from 0 to {MAX_RATE_USD}"
+        ));
+    }
+    // An unusable rate is refused here. Ignored, it would leave its member with no rate.
+    if let Some((slug, _)) = c.rates.iter().find(|(_, v)| rate(v).is_none()) {
+        return Err(format!(
+            "rates: \"{}\" must be [input, output] or [input, output, cache_read]: USD per \
+             million tokens from 0 to {MAX_RATE_USD}, and a cache-read multiplier above 0 and at \
+             most 1",
+            super::util::truncate(&super::util::sanitize(slug), 120)
+        ));
     }
     Ok(())
 }
 
-/// Names an unknown top-level key, but only one shaped like a field name, never a pasted secret.
+/// The highest spending limit accepted. A larger value is refused as a likely mistake.
+const MAX_CAP_USD: f64 = 1_000_000.0;
+
+/// Why a spending limit is refused, if it is. `--max-usd` and `council.json`'s `max_usd` take a
+/// number above 0, up to [`MAX_CAP_USD`].
+pub fn bad_max_usd(v: f64) -> Option<String> {
+    (v.is_nan() || v <= 0.0 || v > MAX_CAP_USD).then(|| {
+        let got = if v.abs() > MAX_CAP_USD {
+            format!("{v:e}")
+        } else {
+            v.to_string()
+        };
+        format!("must be greater than 0 and at most {MAX_CAP_USD}, got {got}")
+    })
+}
+
+/// Names an unknown top-level key when it is shaped like a field name. Any other is not echoed,
+/// as it may be a pasted secret.
 fn unknown_key(serde_error: &str) -> String {
     let Some(rest) = serde_error.strip_prefix("unknown field `") else {
         return String::new();
@@ -141,8 +188,7 @@ fn unknown_key(serde_error: &str) -> String {
     }
 }
 
-/// Re-tightens the directory every save (a restore can leave it 0755); the file goes through the
-/// one private writer.
+/// Sets the directory to 0700 on every save, since a restored backup can leave it wider.
 pub fn save(c: &Council) -> Result<(), String> {
     let p = path().ok_or("cannot determine config directory")?;
     let dir = p.parent().ok_or("config path has no parent")?;
@@ -159,89 +205,58 @@ pub fn save(c: &Council) -> Result<(), String> {
 
 // ── Compiled-in defaults ─────────────────────────────────────────────
 
-/// The compiled-in panels, `-m @default` and `-m @fast` (the same idea at a fraction of the
-/// cost). Version families, not dated snapshots: a baked-in snapshot expires and 404s like a
-/// typo. One lab per seat, for disagreement rather than a ranking; every seat clears
-/// `MODEL_MAX_OUT`, so a truncated round can escalate.
+/// The compiled-in panels, `-m @default` and `-m @fast` (cheaper models). Within a panel, every
+/// model comes from a different company.
 pub const DEFAULT_PANELS: &[(&str, &[&str])] = &[
     (
         "default",
         &[
             "anthropic/claude-opus-5.5",
-            // Never the `-pro` variant: see @fast's first seat.
-            "openai/gpt-6-astra",
-            "moonshotai/kimi-k3",
+            "openai/gpt-6.2-astra",
+            "moonshotai/kimi-k3.1-pro",
             "z-ai/glm-5.3",
         ],
     ),
     (
         "fast",
         &[
-            // Not `-pro`: same rate card, but it bills parallel threads over the whole input.
-            "openai/gpt-5.6-luna",
-            "minimax/minimax-m3",
-            // Not the floating `~…-latest` alias: OpenRouter cannot certify one for zdr.
+            "openai/gpt-6-luna",
             "z-ai/glm-5.3-flash",
-            "deepseek/deepseek-v4-flash",
-            "qwen/qwen3.5-397b-a17b",
+            // The dated id is the current build. The undated one is older.
+            "deepseek/deepseek-v4.1-flash-1017",
+            // Through OpenRouter, so `@fast` needs one provider key and no compiled-in rate.
+            "openrouter:anthropic/claude-haiku-5.5",
         ],
     ),
 ];
 
-/// The panel a run uses when neither `-m` nor the task nor config names one.
-pub const DEFAULT_PANEL: &[&str] = DEFAULT_PANELS[0].1;
-
-/// Other names for a compiled-in panel: `@sota` says what `@default` is for.
-pub const PANEL_ALIASES: &[(&str, &str)] = &[("sota", "default")];
-
-/// Every other name a compiled-in panel answers to, for `doctor` to print.
-pub fn panel_aliases_for(panel: &str) -> Vec<&'static str> {
-    PANEL_ALIASES
-        .iter()
-        .filter(|(_, target)| *target == panel)
-        .map(|(a, _)| *a)
-        .collect()
-}
-
-/// The compiled-in name a panel alias points at. Public: config lookup has to also happen on the
-/// canonical name, or `@sota` would miss a config `default`.
-pub fn canonical_panel(name: &str) -> &str {
-    PANEL_ALIASES
-        .iter()
-        .find(|(a, _)| *a == name)
-        .map_or(name, |(_, target)| *target)
-}
-
 /// A compiled-in panel by name, so `-m @fast` needs no config file.
 pub fn builtin_panel(name: &str) -> Option<&'static [&'static str]> {
-    let name = canonical_panel(name);
     DEFAULT_PANELS
         .iter()
         .find(|(n, _)| *n == name)
         .map(|(_, p)| *p)
 }
 
-/// Short names for the roster. Vocabulary, so it lives in config; these are the fallback.
-/// Wider than `DEFAULT_PANEL` on purpose: swapping a member should not need a full slug.
+/// Short names for model ids. `council.json`'s `aliases` are looked up first. The list covers
+/// models outside the built-in panels (`sol`, `deepseek`), so naming one needs no full id.
 pub const DEFAULT_ALIASES: &[(&str, &str)] = &[
     ("opus", "anthropic/claude-opus-5.5"),
-    ("astra", "openai/gpt-6-astra"),
-    ("sol", "openai/gpt-5.6-sol"),
+    ("astra", "openai/gpt-6.2-astra"),
+    ("sol", "openai/gpt-6.2-sol"),
     ("glm", "z-ai/glm-5.3"),
-    ("minimax", "minimax/minimax-m3"),
-    ("qwen", "qwen/qwen3.5-397b-a17b"),
-    // Both GLM tiers: glm sits in @default, glm-flash in @fast.
-    ("glm-flash", "z-ai/glm-5.3-flash"),
-    ("kimi", "moonshotai/kimi-k3"),
-    // Dated on purpose: unsuffixed v4-pro is an older, dearer build.
+    ("kimi", "moonshotai/kimi-k3.1-pro"),
+    // The undated `v4-pro` id is an older build.
     ("deepseek", "deepseek/deepseek-v4-pro-0813"),
-    // @fast's members, nameable on their own.
-    ("luna", "openai/gpt-5.6-luna"),
-    ("deepseek-flash", "deepseek/deepseek-v4-flash"),
+    // The members of `@fast`.
+    ("luna", "openai/gpt-6-luna"),
+    ("glm-flash", "z-ai/glm-5.3-flash"),
+    ("deepseek-flash", "deepseek/deepseek-v4.1-flash-1017"),
+    ("haiku", "openrouter:anthropic/claude-haiku-5.5"),
 ];
 
-/// Compiled-in rates, for direct wires only: an OpenRouter bill is read back from `usage.cost`.
-/// Valid while the vendor's price is flat in context length.
+/// Compiled-in rates for models called directly. OpenRouter reports each round's cost in
+/// `usage.cost`. A rate holds only while the price does not vary with context length.
 const FALLBACK_RATES: &[(&str, Rate)] = &[("anthropic/claude-opus-5.5", [4.0, 20.0, 0.05])];
 
 /// `[input, output, cache_read]`: USD per million tokens, and the multiplier on input a cache
@@ -251,68 +266,58 @@ pub type Rate = [f64; 3];
 /// The cache-read multiplier when a configured rate names none.
 const DEFAULT_CACHE_READ: f64 = 0.1;
 
-/// Brave's list price, $5 per 1,000 requests on the Search plan (brave.com/search/api). Free
-/// monthly credits are ignored, so it over-reports for a light user, the safe direction.
+/// The Brave Search API list price, $5 per 1,000 requests on the Search plan
+/// (brave.com/search/api). Free monthly credits are not subtracted, so the reported cost can be
+/// higher than the bill.
 const FALLBACK_BRAVE_USD: f64 = 0.005;
 
-/// What one Brave call costs. `None` only for a price `load` would have refused; an explicit `0`
-/// (free credits, an internal endpoint) is kept.
+/// The price of one search. `None` only for a price `load` refuses; a configured `0` is kept.
 pub fn brave_price(c: &Council) -> Option<f64> {
     publishable_usd(c.brave_price_per_call_usd.unwrap_or(FALLBACK_BRAVE_USD))
 }
 
-/// Whether the price above is the operator's, for `doctor`.
-pub fn brave_price_is_configured(c: &Council) -> bool {
-    c.brave_price_per_call_usd.is_some()
-}
-
-/// A USD figure this program will publish, the one predicate every price passes: non-negative (a
-/// negative bound satisfies any `--max-usd`), finite, and finite in microdollars, since
-/// `output::micro` scales by 1e6 and an infinity renders as `null`.
+/// A USD amount bx can publish. It is finite, non-negative (a negative price would lower the
+/// cost counted toward the spending limit) and finite in microdollars: `output::micro` scales by
+/// 1e6, and JSON renders an infinity as `null`.
 pub fn publishable_usd(v: f64) -> Option<f64> {
-    (v.is_finite() && v >= 0.0 && (v * 1e6).is_finite()).then_some(v)
+    // `-0.0` passes the sign check and prints as `$-0.00`. Adding `0.0` makes it `0.0`.
+    (v.is_finite() && v >= 0.0 && (v * 1e6).is_finite()).then_some(v + 0.0)
 }
 
-/// The most a configured rate may be per million tokens: above it `worst_case` overflows. Far
-/// above any real price, so it only bounds a typo.
+/// The most a configured price may be, per million tokens or per search. It keeps `worst_case`
+/// finite and is far above any real price.
 const MAX_RATE_USD: f64 = 1e6;
 
-/// A slug's rate, configured else compiled-in. An unusable one is ignored, with a warning.
-pub fn rate_for(c: &Council, slug: &str) -> Option<Rate> {
-    let r = match c.rates.get(slug).map(Vec::as_slice) {
-        None => {
-            return FALLBACK_RATES
-                .iter()
-                .find(|(s, _)| *s == slug)
-                .map(|(_, r)| *r);
-        }
-        Some(&[i, o]) => [i, o, DEFAULT_CACHE_READ],
-        Some(&[i, o, read]) => [i, o, read],
-        Some(_) => [f64::NAN; 3],
+/// A `rates` entry as a [`Rate`], if it is usable; `check` refuses the others at load.
+fn rate(v: &[f64]) -> Option<Rate> {
+    let r = match *v {
+        [i, o] => [i, o, DEFAULT_CACHE_READ],
+        [i, o, read] => [i, o, read],
+        _ => return None,
     };
-    let ok = r
-        .iter()
-        .all(|v| publishable_usd(*v).is_some_and(|v| v <= MAX_RATE_USD))
-        && r[2] > 0.0
-        && r[2] <= 1.0;
-    if !ok {
-        // Said, not swallowed: an unpriced member is one `--max-usd` does not cover.
-        note!(
-            "warning: ignoring unusable rate for {slug}: {:?}",
-            c.rates[slug]
-        );
-    }
-    ok.then_some(r)
+    let priced = |v: &f64| publishable_usd(*v).is_some_and(|v| v <= MAX_RATE_USD);
+    (r.iter().all(priced) && r[2] > 0.0 && r[2] <= 1.0).then_some(r)
 }
 
-/// The endpoints a model may be served by, if the operator named any; keyed as [`rate_for`] is.
+/// A slug's rate, configured else compiled-in.
+pub fn rate_for(c: &Council, slug: &str) -> Option<Rate> {
+    match c.rates.get(slug) {
+        Some(v) => rate(v),
+        None => FALLBACK_RATES
+            .iter()
+            .find(|(s, _)| *s == slug)
+            .map(|(_, r)| *r),
+    }
+}
+
+/// The endpoints a model may be served by, if `council.json` lists any. Keyed as [`rate_for`] is.
 pub fn providers_for(c: &Council, slug: &str) -> Vec<String> {
     c.providers.get(slug).cloned().unwrap_or_default()
 }
 
-/// `entry` with its model chased through the alias table. Looked up without its wire prefix
-/// (`direct:opus` is `opus`); the first prefix named, on the entry else a value, is kept. A cycle
-/// is an error.
+/// `entry` with its model resolved through the alias table until no alias matches. The lookup
+/// ignores a `direct:`/`openrouter:` prefix. The result keeps the entry's prefix, else the first
+/// one an alias value carries. A cycle is an error.
 pub fn alias<'a>(c: &'a Council, entry: &'a str) -> Result<String, String> {
     let bare = super::output::bare_slug(entry);
     let mut wire = &entry[..entry.len() - bare.len()];
@@ -342,9 +347,8 @@ fn alias_once<'a>(c: &'a Council, name: &str) -> Option<&'a str> {
 
 // ── Credentials and endpoints ────────────────────────────────────────
 
-/// The allowlist is `Wire.host`, plus loopback for a local mock: every inference URL is
-/// `base + wire.path`. The carve-out means a local process that can set a `BX_COUNCIL_*_BASE_URL`
-/// can receive a key.
+/// Accepts `Wire.host`, or an `http://` loopback URL for a local mock. A process that can set a
+/// `BX_COUNCIL_*_BASE_URL` variable can therefore have a provider key sent to a local port.
 pub fn check_base_url(w: &super::wire::Wire, url: &str) -> Result<String, String> {
     let url = url.trim_end_matches('/');
     if url == w.host {
@@ -352,14 +356,17 @@ pub fn check_base_url(w: &super::wire::Wire, url: &str) -> Result<String, String
     }
     if let Some(rest) = url.strip_prefix("http://") {
         let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
-        // Userinfo hides the host (`http://127.0.0.1@evil.com` is evil.com); a `?` or `#` would
-        // swallow the API path appended to the base.
+        // Userinfo hides the host (`http://127.0.0.1@evil.com` is evil.com). After a `?` or `#`,
+        // the API path appended to the base would be read as query or fragment. ureq refuses a
+        // space or a control character, and would do so on every member's request.
         if !authority.contains('@')
             && !path.contains(['?', '#'])
+            && path.bytes().all(|b| b.is_ascii_graphic())
             && let Ok((host, port)) = crate::parse_authority(authority)
         {
-            // Resolved once and pinned to the literal IP, as the Brave allowlist is: ureq
-            // re-resolves a name on every connect, which is a rebinding window.
+            // `localhost` is resolved once and replaced by the literal IP, as `main.rs` does for
+            // the Brave base URL. ureq resolves a name on every connect, which allows DNS
+            // rebinding.
             let literal = host
                 .parse::<std::net::IpAddr>()
                 .map(|ip| ip.is_loopback().then(|| authority.to_string()))
@@ -378,14 +385,15 @@ pub fn check_base_url(w: &super::wire::Wire, url: &str) -> Result<String, String
             }
         }
     }
-    // Never echoed: userinfo, path, query and fragment can each carry a key.
+    // The URL is not echoed, because its userinfo, path, query or fragment can carry a key.
     Err(format!(
-        "{} base URL not allowed\nhint: allowed is {}, or http://localhost:<port>",
+        "{} base URL not allowed\nhint: use {}, or http://localhost:<port>",
         w.name, w.host
     ))
 }
 
-/// Our own variables, never the vendor SDKs': those point other tools at routers and proxies.
+/// Reads bx's own variable. The provider SDKs' base-URL variables are ignored, because they are
+/// set to send other tools through proxies.
 pub fn base_url(w: &super::wire::Wire) -> Result<String, String> {
     match std::env::var(w.base_env)
         .ok()
@@ -396,22 +404,25 @@ pub fn base_url(w: &super::wire::Wire) -> Result<String, String> {
     }
 }
 
-/// Env var, then config file. Never a CLI flag: argv is world-readable and logged.
+/// The environment variable, then `council.json`. No flag takes a key, because argv is
+/// world-readable and gets logged.
 pub fn key_for(c: &Council, wire: &str) -> Option<String> {
     let from_file = match wire {
         "anthropic" => &c.anthropic_api_key,
         "openai" => &c.openai_api_key,
-        _ => &c.openrouter_api_key,
+        "openrouter" => &c.openrouter_api_key,
+        _ => return None,
     };
-    std::env::var(super::resolve::env_of(wire))
+    std::env::var(super::wire::env_of(wire))
         .ok()
         .and_then(crate::config::trim_non_empty)
         .or_else(|| from_file.clone().and_then(crate::config::trim_non_empty))
 }
 
-/// Refuses a key that is obviously another provider's, before sending leaks it.
+/// Refuses a key that starts with another provider's prefix, before a request sends it to the
+/// wrong provider. Also refuses a key that is too short or cannot be a header value.
 pub fn check_key(wire: &str, key: &str) -> Result<(), String> {
-    // Every other wire's prefix; an unknown wire name is checked against all of them.
+    // Every other provider's prefix. An unknown name is checked against all of them.
     let wrong = super::wire::TABLE
         .iter()
         .filter(|w| w.name != wire)
@@ -422,25 +433,12 @@ pub fn check_key(wire: &str, key: &str) -> Result<(), String> {
             "{wire} key starts with '{p}', which is another provider's prefix"
         )),
         None if key.len() < 8 => Err(format!("{wire} key is too short")),
-        // Printable ASCII: a key is a header value, and ureq checks only `authorization`, so a
-        // bad `x-api-key` is sent, or fails mid-run after the panel is paid for.
+        // Printable ASCII only, since the key is sent as a header value.
         None if key.chars().any(|c| !c.is_ascii_graphic()) => Err(format!(
             "{wire} key contains a character that cannot appear in a header value"
         )),
         None => Ok(()),
     }
-}
-
-/// The two config-supplied header values, refused here rather than by ureq mid-run.
-pub fn check_headers(c: &Council) -> Result<(), String> {
-    for (name, v) in [("referer", &c.referer), ("title", &c.title)] {
-        if v.as_deref()
-            .is_some_and(|v| v.chars().any(char::is_control))
-        {
-            return Err(format!("council.{name} contains a control character"));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

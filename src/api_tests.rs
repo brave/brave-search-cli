@@ -683,14 +683,94 @@ fn an_oversized_body_is_detected_by_the_read_loop_and_flagged() {
         let r = get_raw(&agent, &format!("http://127.0.0.1:{port}/"), &[], 4096).unwrap();
         assert_eq!(r.status, 200);
         assert_eq!(r.body.len(), want_body, "body of {len} against a 4096 cap");
-        assert_eq!(r.oversized(), want_oversized, "body of {len}");
+        assert_eq!(r.oversized, want_oversized, "body of {len}");
     }
 }
 
-/// A body dripped a byte at a time is cut off at `get_raw`'s own deadline, though the agent here
-/// sets none. What arrived is kept and flagged, since the status line was paid for.
+/// The other side of `direct`: an `https://` request keeps the agent's proxy, so a network that
+/// only routes through one still reaches the provider.
 #[test]
-fn a_dripped_get_body_is_cut_off_at_the_calls_own_deadline() {
+fn an_https_request_still_goes_through_the_agents_proxy() {
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let asked = std::thread::spawn(move || {
+        let mut sock = listener.incoming().flatten().next().unwrap();
+        let mut r = BufReader::new(sock.try_clone().unwrap());
+        let (mut line, mut header) = (String::new(), String::new());
+        r.read_line(&mut line).unwrap();
+        // To the blank line: a close over unread bytes resets the connection under the reply.
+        while r.read_line(&mut header).unwrap_or(0) > 2 {
+            header.clear();
+        }
+        let _ = sock.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+        line
+    });
+    let agent = ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .proxy(Some(ureq::Proxy::new(&proxy).unwrap()))
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build(),
+    );
+    let url = "https://provider.invalid/";
+    let refused = direct(agent.get(url), url).call().unwrap_err();
+    assert!(
+        matches!(refused, ureq::Error::ConnectProxyFailed(_)),
+        "{refused}"
+    );
+    assert_eq!(
+        asked.join().unwrap(),
+        "CONNECT provider.invalid:443 HTTP/1.1\r\n"
+    );
+}
+
+/// A gzip body is handed over as sent: decoding it would let 96 bytes on the wire pass the limit
+/// as 64 KiB in memory.
+#[test]
+fn a_gzip_body_is_not_decoded_so_the_limit_bounds_what_is_held() {
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    // 64 KiB of zeros: gzip header, one deflate block, CRC-32, length.
+    let mut bomb =
+        b"\x1f\x8b\x08\0\0\0\0\0\0\xff\xed\xc1\x01\x01\0\0\0\x80\x90\xfe\xaf\xee\x08\x0a".to_vec();
+    bomb.resize(bomb.len() + 63, 0);
+    bomb.extend_from_slice(b"\x6a\xeb\x8e\x97\xd7\0\0\x01\0");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = bomb.clone();
+    std::thread::spawn(move || {
+        let Some(mut sock) = listener.incoming().flatten().next() else {
+            return;
+        };
+        let mut r = BufReader::new(sock.try_clone().unwrap());
+        let mut line = String::new();
+        while r.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+            line.clear();
+        }
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let _ = sock.write_all(head.as_bytes());
+        let _ = sock.write_all(&body);
+    });
+    let url = format!("http://127.0.0.1:{port}/");
+    let r = post_raw(&agent(5), &url, &[], b"", 1024, Duration::from_secs(5)).unwrap();
+    assert!(
+        r.body == bomb,
+        "{} bytes held under a 1024-byte limit",
+        r.body.len()
+    );
+}
+
+/// A body dripped a byte at a time is cut off at the agent's deadline, which bounds the whole
+/// call. What arrived is kept and flagged, since the status line was paid for.
+#[test]
+fn a_dripped_get_body_is_cut_off_at_the_agents_deadline() {
     use std::io::Write as _;
     use std::net::TcpListener;
 
@@ -706,31 +786,74 @@ fn a_dripped_get_body_is_cut_off_at_the_calls_own_deadline() {
             line.clear();
         }
         let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n");
-        // Twice the deadline, then gone, so a regression fails on the elapsed time.
-        for _ in 0..150 {
+        // Four times the deadline, then gone, so a regression fails on the elapsed time.
+        for _ in 0..20 {
             if sock.write_all(b"x").is_err() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(200));
         }
     });
-    let agent = ureq::Agent::new_with_config(
-        ureq::config::Config::builder()
-            .http_status_as_error(false)
-            .build(),
-    );
     let started = std::time::Instant::now();
     let url = format!("http://127.0.0.1:{port}/");
-    let r = get_raw(&agent, &url, &[], 4096).unwrap();
+    let r = get_raw(&agent(1), &url, &[], 4096).unwrap();
     let took = started.elapsed();
     assert!(
-        took < GET_DEADLINE + Duration::from_secs(3),
+        took < Duration::from_secs(3),
         "the drip outlived the deadline: {took:?}"
     );
     assert_eq!(r.status, 200);
-    assert!(
-        r.truncated() && !r.body.is_empty(),
-        "{} bytes",
-        r.body.len()
+    assert!(r.truncated && !r.body.is_empty(), "{} bytes", r.body.len());
+}
+
+// ── a SOCKS proxy in the environment ─────────────────────────────
+
+/// Every scheme and spelling of a proxy value; each variable; a later variable shadowed by an
+/// earlier one that parses; an earlier one skipped because it does not; `NO_PROXY` not read.
+#[test]
+fn the_socks_proxy_ureq_would_select_is_named_and_a_shadowed_one_is_not() {
+    const HTTP: &str = "http://user:pw@proxy.example:3128";
+    const SOCKS: &str = "socks5h://user:pw@proxy.example:1080";
+    let named = |env: &[(&str, &str)]| {
+        socks_proxy_var(|name| {
+            env.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.to_string())
+        })
+    };
+
+    assert_eq!(named(&[]), None);
+    for value in [
+        "socks4://h",
+        "socks4a://h",
+        "socks5://h",
+        "socks5h://h",
+        "socks://h:1080",
+        "SOCKS5H://h",
+        SOCKS,
+    ] {
+        assert_eq!(named(&[("ALL_PROXY", value)]), Some("ALL_PROXY"), "{value}");
+    }
+    for value in [HTTP, "https://h", "HTTP://h", "127.0.0.1:3128", "h"] {
+        assert_eq!(named(&[("ALL_PROXY", value)]), None, "{value}");
+    }
+    // ureq's order: each variable alone, then against the one read after it.
+    for pair in PROXY_VARS.windows(2) {
+        let (first, second) = (pair[0], pair[1]);
+        assert_eq!(named(&[(second, SOCKS)]), Some(second));
+        assert_eq!(named(&[(first, SOCKS), (second, HTTP)]), Some(first));
+        assert_eq!(named(&[(first, HTTP), (second, SOCKS)]), None, "{first}");
+    }
+    // A value ureq cannot parse is skipped, so the next variable decides.
+    for skipped in ["", " ", "not a url", "ftp://h", "http://[bad", "socks5h://"] {
+        let env = [("ALL_PROXY", skipped), ("http_proxy", SOCKS)];
+        assert_eq!(named(&env), Some("http_proxy"), "{skipped:?}");
+        let env = [("ALL_PROXY", skipped), ("http_proxy", HTTP)];
+        assert_eq!(named(&env), None, "{skipped:?}");
+    }
+    assert_eq!(
+        named(&[("NO_PROXY", "*"), ("HTTPS_PROXY", SOCKS)]),
+        Some("HTTPS_PROXY")
     );
+    assert_eq!(named(&[("NO_PROXY", SOCKS), ("no_proxy", SOCKS)]), None);
 }

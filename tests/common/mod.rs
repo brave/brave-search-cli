@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
+#[cfg(unix)]
+include!("modes.rs");
+
 pub const BX: &str = env!("CARGO_BIN_EXE_bx");
 
 /// Refuses connections: a regression that reaches the network exits 5 instead of billing.
@@ -33,7 +36,9 @@ pub fn bx_in(home: &Path) -> Command {
 /// command, so a shell that execs `bx` gets the same sandbox. Stdio defaults to what
 /// `output()` uses, so a spawn never inherits the developer's terminal.
 pub fn sandbox<'a>(c: &'a mut Command, home: &Path) -> &'a mut Command {
+    // In `home`, so a relative path a test passes cannot land in the checkout.
     c.env_clear()
+        .current_dir(home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -42,7 +47,8 @@ pub fn sandbox<'a>(c: &'a mut Command, home: &Path) -> &'a mut Command {
     } else {
         &["PATH"]
     };
-    for var in keep {
+    // `LLVM_PROFILE_FILE`: without it a coverage run records nothing a spawned `bx` executes.
+    for var in keep.iter().chain(&["LLVM_PROFILE_FILE"]) {
         if let Some(v) = std::env::var_os(var) {
             c.env(var, v);
         }
@@ -60,6 +66,85 @@ pub fn sandbox<'a>(c: &'a mut Command, home: &Path) -> &'a mut Command {
         c.env(var, DEAD);
     }
     c.env("NO_PROXY", "*")
+}
+
+/// A CONNECT proxy for a spawn to be pointed at: grants the first tunnel request on each
+/// connection, answers 403 to what comes through it, and records every byte it is sent.
+/// Returns its URL and the record, which starts each connection with `[connection]`.
+pub fn recording_proxy() -> (String, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    std::thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let record = record.clone();
+            std::thread::spawn(move || {
+                record.lock().unwrap().extend_from_slice(b"[connection]\n");
+                let mut buf = [0u8; 4096];
+                for reply in [
+                    "HTTP/1.1 200 OK\r\n\r\n",
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ] {
+                    // One head per reply, which can arrive a line at a time.
+                    let mut head = Vec::new();
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n @ 1..) = sock.read(&mut buf) else {
+                            return;
+                        };
+                        head.extend_from_slice(&buf[..n]);
+                        record.lock().unwrap().extend_from_slice(&buf[..n]);
+                    }
+                    let _ = sock.write_all(reply.as_bytes());
+                }
+            });
+        }
+    });
+    (url, seen)
+}
+
+/// A CONNECT proxy standing in for a sandbox's way out: every tunnel lands on `port`, whatever
+/// address was asked for. Returns its URL and the request line of each tunnel.
+pub fn tunnel_proxy(port: u16) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = asked.clone();
+    std::thread::spawn(move || {
+        for mut client in listener.incoming().flatten() {
+            let record = record.clone();
+            std::thread::spawn(move || {
+                // The client waits for the grant, so nothing of its request is buffered here.
+                let mut head = BufReader::new(client.try_clone().unwrap()).lines();
+                let Some(Ok(first)) = head.next() else {
+                    return;
+                };
+                if head
+                    .find(|l| l.as_ref().map_or(true, |l| l.is_empty()))
+                    .is_none()
+                {
+                    return;
+                }
+                record.lock().unwrap().push(first);
+                let Ok(mut host) = TcpStream::connect(("127.0.0.1", port)) else {
+                    return;
+                };
+                let _ = client.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                let (mut from_client, mut to_host) =
+                    (client.try_clone().unwrap(), host.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from_client, &mut to_host);
+                    let _ = to_host.shutdown(Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut host, &mut client);
+                let _ = client.shutdown(Shutdown::Write);
+            });
+        }
+    });
+    (url, asked)
 }
 
 /// `root` as `bx` spells it: build from this any path compared to one `bx` prints.
@@ -112,6 +197,17 @@ pub fn finish(child: Child) -> Output {
             panic!("bx ({pid}) did not exit within {LIMIT:?}");
         }
     }
+}
+
+/// A FIFO at `path`, by the system call: no `mkfifo` binary is needed.
+#[cfg(unix)]
+#[track_caller]
+pub fn mkfifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid C string; mkfifo only creates the node.
+    let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
 }
 
 pub trait Bounded {
@@ -183,7 +279,7 @@ impl Pty {
         std::io::Write::write_all(&mut self.master, bytes).unwrap();
     }
 
-    pub fn echo(&self) -> bool {
+    fn modes(&self) -> libc::termios {
         use std::os::fd::AsRawFd;
         // SAFETY: all-zero is a valid `termios`; musl leaves some fields unwritten.
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
@@ -191,7 +287,26 @@ impl Pty {
             unsafe { libc::tcgetattr(self.probe.as_raw_fd(), &mut t) },
             0
         );
-        t.c_lflag & libc::ECHO != 0
+        t
+    }
+
+    /// The local modes: `ECHO`, `ICANON` and the rest.
+    pub fn lflag(&self) -> libc::tcflag_t {
+        self.modes().c_lflag
+    }
+
+    /// Turns local modes off, as a shell's line editor does.
+    pub fn clear(&self, lflag: libc::tcflag_t) {
+        use std::os::fd::AsRawFd;
+        let mut t = self.modes();
+        t.c_lflag &= !lflag;
+        // SAFETY: a valid `termios`.
+        let rc = unsafe { libc::tcsetattr(self.probe.as_raw_fd(), libc::TCSANOW, &t) };
+        assert_eq!(rc, 0);
+    }
+
+    pub fn echo(&self) -> bool {
+        self.lflag() & libc::ECHO != 0
     }
 
     /// Waits for echo to be `on`, failing rather than hanging.

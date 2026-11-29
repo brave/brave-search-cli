@@ -133,6 +133,19 @@ fn the_default_config_dir_is_tightened_even_if_it_already_existed() {
     assert_eq!(mode_of(&path), 0o600, "key file left readable by others");
 }
 
+/// A spawn that sets no directory runs in its sandbox: a relative path cannot reach the checkout.
+#[test]
+fn a_relative_path_resolves_inside_the_sandbox() {
+    let home = tempfile::tempdir().unwrap();
+    let out = bx_in(home.path())
+        .args(["config", "set-key", KEY, "--config", "stray-config.json"])
+        .bounded_output();
+    assert!(out.status.success());
+    // Removed before asserting, so a failure does not leave the file in the checkout.
+    let in_checkout = std::fs::remove_file("stray-config.json").is_ok();
+    assert!(!in_checkout && home.path().join("stray-config.json").exists());
+}
+
 #[test]
 fn a_bare_relative_config_path_writes_to_the_working_directory() {
     // `--config config.json` gives an empty parent path — the only caller that can, and
@@ -280,6 +293,29 @@ fn prompt(pty: &Pty, config: &Path) -> std::process::Command {
     c
 }
 
+/// A key on a pipe is refused before the prompt: nothing is read, and nothing is said about
+/// echo, which a pipe does not have.
+#[test]
+fn set_key_on_a_pipe_is_refused_before_the_prompt() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("c.json");
+    let mut child = bx_in(dir.path())
+        .args(["config", "set-key", "--config"])
+        .arg(&config)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = writeln!(child.stdin.take().unwrap(), "{KEY}");
+    let out = finish(child);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: no key argument provided and stdin is not a terminal\n"
+    );
+    assert!(!config.exists());
+}
+
 /// The paste is never echoed, and echo is back once the key is saved.
 #[test]
 fn a_pasted_key_is_hidden_then_echo_is_restored() {
@@ -382,4 +418,201 @@ fn nohup_survives_a_hangup_at_the_prompt() {
     let out = finish(child);
     assert!(out.status.success(), "{:?}", out.status);
     assert!(std::fs::read_to_string(&config).unwrap().contains(KEY));
+}
+
+/// Makes `c` a job of a shell on its stdin terminal: the foreground job, or one started with
+/// `&`. When the job stops, the shell sets the terminal to echo whole lines, gives it to the job
+/// and continues it, as bash and zsh do across Ctrl-Z and `fg`. The spawned child is the shell;
+/// it exits with the job's status.
+fn as_a_job(c: &mut std::process::Command, background: bool) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: async-signal-safe calls only, between fork and exec.
+    unsafe {
+        c.pre_exec(move || {
+            libc::setsid();
+            libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+            let job = libc::fork();
+            if job == 0 {
+                libc::setpgid(0, 0);
+                while !background && libc::tcgetpgrp(0) != libc::getpid() {
+                    libc::sched_yield();
+                }
+                return Ok(());
+            }
+            // `spawn` returns once every copy of its exec-error pipe is closed.
+            for fd in 3..1024 {
+                libc::close(fd);
+            }
+            // The shell changes the terminal from the background.
+            libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+            libc::setpgid(job, job);
+            if !background {
+                libc::tcsetpgrp(0, job);
+            }
+            let mut status = 0;
+            while libc::waitpid(job, &mut status, libc::WUNTRACED) == job
+                && libc::WIFSTOPPED(status)
+            {
+                let mut t: libc::termios = std::mem::zeroed();
+                libc::tcgetattr(0, &mut t);
+                t.c_lflag |= libc::ECHO | libc::ICANON;
+                libc::tcsetattr(0, libc::TCSANOW, &t);
+                libc::tcsetpgrp(0, job);
+                libc::kill(job, libc::SIGCONT);
+            }
+            libc::_exit(if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else {
+                99
+            })
+        });
+    }
+}
+
+/// Ctrl-Z (and Ctrl-Y, the delayed suspend of macOS and the BSDs) at the prompt does not stop
+/// it, so no shell turns echo back on before the key is typed.
+#[test]
+fn a_suspend_key_at_the_prompt_does_not_unhide_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("c.json");
+    let mut pty = Pty::new();
+    let mut c = prompt(&pty, &config);
+    as_a_job(&mut c, false);
+    let child = c.spawn().unwrap();
+    pty.wait_echo(false);
+    pty.type_in(b"\x19\x1a");
+    // A stopped prompt has echo back within this; one that ignores the keys never does.
+    for _ in 0..50 {
+        if pty.echo() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Ctrl-U first: where Ctrl-Y is an ordinary character, it is in the line.
+    pty.type_in(format!("\x15{KEY}\n").as_bytes());
+    let out = finish(child);
+    assert!(
+        out.status.success(),
+        "{:?} {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(std::fs::read_to_string(&config).unwrap().contains(KEY));
+    let echoed = pty.echoed();
+    assert!(
+        !String::from_utf8_lossy(&echoed).contains(KEY),
+        "the key was echoed: {echoed:?}"
+    );
+}
+
+/// `bx config set-key &`, then `fg`: the prompt starts while the shell's line editor holds the
+/// terminal. It waits for the terminal, hides the key, and leaves the modes `fg` set.
+#[test]
+fn a_prompt_started_in_the_background_hides_the_key_once_it_has_the_terminal() {
+    const BOTH: libc::tcflag_t = libc::ECHO | libc::ICANON;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("c.json");
+    let mut pty = Pty::new();
+    pty.clear(BOTH);
+    let mut c = prompt(&pty, &config);
+    as_a_job(&mut c, true);
+    let child = c.spawn().unwrap();
+    // Hidden in the foreground within this; a prompt that kept the editor's modes never is.
+    for _ in 0..500 {
+        if pty.lflag() & BOTH == libc::ICANON {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    pty.type_in(format!("{KEY}\n").as_bytes());
+    let out = finish(child);
+    assert!(
+        out.status.success(),
+        "{:?} {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(std::fs::read_to_string(&config).unwrap().contains(KEY));
+    assert_eq!(pty.lflag() & BOTH, BOTH, "the editor's modes were restored");
+    let echoed = pty.echoed();
+    assert!(
+        !String::from_utf8_lossy(&echoed).contains(KEY),
+        "the key was echoed: {echoed:?}"
+    );
+}
+
+/// A background prompt that cannot be stopped (`SIGTTIN` ignored) never gets the terminal: it
+/// says the input is visible and leaves the modes alone, and its read fails as the kernel rules.
+#[test]
+fn a_background_prompt_that_cannot_stop_leaves_the_terminal_alone() {
+    use std::os::unix::process::CommandExt;
+    const BOTH: libc::tcflag_t = libc::ECHO | libc::ICANON;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("c.json");
+    let mut pty = Pty::new();
+    pty.clear(BOTH);
+    // Typed ahead: a prompt that took the terminal would read it and exit 0.
+    pty.type_in(format!("{KEY}\n").as_bytes());
+    let mut c = prompt(&pty, &config);
+    as_a_job(&mut c, true);
+    // SAFETY: async-signal-safe; runs in the job, after `as_a_job`'s fork.
+    unsafe {
+        c.pre_exec(|| {
+            libc::signal(libc::SIGTTIN, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let out = finish(c.spawn().unwrap());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("(input will be visible"), "{stderr}");
+    assert!(!config.exists());
+    assert_eq!(pty.lflag() & BOTH, 0, "the terminal's modes were changed");
+}
+
+/// A terminal out of canonical mode delivers a line of any length. One that fills the limit is
+/// refused and nothing is saved.
+#[test]
+fn a_line_too_long_to_be_a_key_is_refused_at_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("c.json");
+    let mut pty = Pty::new();
+    pty.clear(libc::ICANON);
+    let child = prompt(&pty, &config).spawn().unwrap();
+    pty.wait_echo(false);
+    pty.type_in(format!("{}\n", "a".repeat(4200)).as_bytes());
+    let out = finish(child);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("too long for a key"), "{stderr}");
+    assert!(!config.exists());
+    assert!(pty.echo(), "echo left off");
+}
+
+/// `bx council set-key` uses the same prompt. In the same background job it says the input is
+/// visible, saves nothing and leaves the terminal's modes alone.
+#[test]
+fn a_background_council_prompt_that_cannot_stop_says_the_input_is_visible() {
+    use std::os::unix::process::CommandExt;
+    const BOTH: libc::tcflag_t = libc::ECHO | libc::ICANON;
+    let dir = tempfile::tempdir().unwrap();
+    let mut pty = Pty::new();
+    pty.clear(BOTH);
+    pty.type_in(b"sk-proj-typedahead000000000000\n");
+    let mut c = bx_in(dir.path());
+    c.args(["council", "set-key", "--via", "openai"])
+        .stdin(pty.stdin());
+    as_a_job(&mut c, true);
+    // SAFETY: async-signal-safe; runs in the job, after `as_a_job`'s fork.
+    unsafe {
+        c.pre_exec(|| {
+            libc::signal(libc::SIGTTIN, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let out = finish(c.spawn().unwrap());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("(input is visible"), "{stderr}");
+    assert!(!dir.path().join("brave-search/council.json").exists());
+    assert_eq!(pty.lflag() & BOTH, 0, "the terminal's modes were changed");
 }

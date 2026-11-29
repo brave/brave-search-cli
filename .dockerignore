@@ -4,6 +4,7 @@
 .github/
 target/
 dist/
+.claude/
 *.md
 .env*
 

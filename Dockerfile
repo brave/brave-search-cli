@@ -18,7 +18,7 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-gnu-gcc
 WORKDIR /src
 COPY . .
 
-RUN cargo build --release --target "$TARGET"
+RUN cargo build --release --locked --target "$TARGET"
 
 FROM scratch
 ARG TARGET

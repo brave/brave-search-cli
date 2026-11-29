@@ -81,8 +81,8 @@ main() {
                  "expected format: vX.Y.Z (e.g., v1.0.0)" ;;
     esac
     case "${VERSION#v}" in
-        *[!0-9.]*|*..*|*.|*.*.*.*) error "invalid version format: ${VERSION}" \
-                                          "expected format: vX.Y.Z (e.g., v1.0.0)" ;;
+        *[!0-9.]*|*.*.*.*) error "invalid version format: ${VERSION}" \
+                                  "expected format: vX.Y.Z (e.g., v1.0.0)" ;;
     esac
 
     version_num="${VERSION#v}"

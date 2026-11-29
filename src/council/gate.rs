@@ -1,17 +1,17 @@
-//! The trust gate. Validates **delivery**, not quality: `Delivered` means something of plausible
-//! size was published, never that the review is good. No deterministic check can judge that, and
-//! a formatting test would be a Goodhart target.
+//! The delivery check. `Delivered` means a complete reply of plausible size was written. It says
+//! nothing about the reply's quality, which no deterministic check can judge.
 //!
-//! **The order is load-bearing**: transport signals, then shape, then substance, so a truncated
-//! or errored reply is never published on the strength of its prefix.
+//! The checks run in a fixed order: what the provider reported (an error, a refusal, a cut-off
+//! reply), then why the loop stopped, then the text. A reply that failed or was cut off is
+//! rejected before its text is measured.
 
 use super::member::Report;
 use super::types::{Outcome, Reason};
 
-/// Named by both sentences that offer it, so the two cannot drift apart.
+/// Shared by every message that gives this advice.
 const REASONING_LEVER: &str = "lower --effort or raise --max-tokens";
 
-/// Unicode's `Default_Ignorable_Code_Point`: invisible wherever it is not understood.
+/// Whether `c` is a Unicode `Default_Ignorable_Code_Point`, which renders as nothing.
 fn default_ignorable(c: char) -> bool {
     matches!(c as u32,
         0x00ad | 0x034f | 0x061c | 0x115f..=0x1160 | 0x17b4..=0x17b5 | 0x180b..=0x180f
@@ -20,9 +20,105 @@ fn default_ignorable(c: char) -> bool {
         | 0xe0000..=0xe0fff)
 }
 
-/// Judges the loop's own report against the task's `min_reply_chars`. `e.text` must already be
-/// the redacted, sanitized text that will be published: both shrink it.
-pub fn evaluate(e: &Report, min_reply_chars: usize) -> Outcome {
+/// The length `Floor` measures: characters that render, with a run of whitespace counted as one,
+/// so padding adds nothing. `sanitize` leaves some invisible characters in the text.
+fn visible_len(text: &str) -> usize {
+    let seen = text.trim().chars().filter(|c| !default_ignorable(*c));
+    seen.fold((0, false), |(n, gap), c| {
+        let ws = c.is_whitespace();
+        (n + usize::from(!(ws && gap)), ws)
+    })
+    .0
+}
+
+/// The code fence open at the current Markdown line, as its character and length (CommonMark).
+#[derive(Default)]
+pub struct Fence(Option<(char, usize)>);
+
+impl Fence {
+    /// Takes the next line. Returns its text when it is a `## ` heading outside a fence.
+    pub fn heading<'a>(&mut self, line: &'a str) -> Option<&'a str> {
+        // Up to three leading spaces on a fence or heading; four is an indented code block.
+        let bare = line.trim_start_matches(' ');
+        if line.len() - bare.len() > 3 {
+            return None;
+        }
+        let mark = bare.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let run = mark.map_or(0, |m| bare.chars().take_while(|c| *c == m).count());
+        match (self.0, mark) {
+            // Closed by the same character, at least as long, then only spaces or tabs.
+            (Some((open, len)), Some(m))
+                if m == open
+                    && run >= len
+                    && bare[run..].bytes().all(|b| matches!(b, b' ' | b'\t')) =>
+            {
+                self.0 = None;
+            }
+            // A backtick info string may not hold a backtick, so ```x``` is a code span.
+            (None, Some(m)) if run >= 3 && !(m == '`' && bare[run..].contains('`')) => {
+                self.0 = Some((m, run));
+            }
+            _ => {}
+        }
+        bare.strip_prefix("## ").filter(|_| self.0.is_none())
+    }
+}
+
+/// Whether heading `h` starts with the title `want`, in any case, with no letter or digit after
+/// it. `A. FATALITIES` does not match `A. FATAL`.
+fn titled(h: &str, want: &str) -> bool {
+    let cut = h.trim_start().split_at_checked(want.len());
+    cut.is_some_and(|(head, rest)| {
+        head.eq_ignore_ascii_case(want) && !rest.starts_with(char::is_alphanumeric)
+    })
+}
+
+/// Whether `text` has the task's format: every heading of `want`, in order and outside a code
+/// fence, each with a letter or digit on a line under it. "NONE" is enough. Text on the heading
+/// line does not count, because the prompt's own heading lines carry text there.
+fn follows<'a>(text: &str, mut want: impl Iterator<Item = &'a str>) -> bool {
+    let mut next = want.next();
+    if next.is_none() {
+        return false;
+    }
+    let mut fence = Fence::default();
+    // Whether the open section has text. What precedes the first heading is not a section.
+    let mut filled = true;
+    for line in text.lines() {
+        if fence
+            .heading(line)
+            .zip(next)
+            .is_some_and(|(h, title)| titled(h, title))
+        {
+            if !filled {
+                return false;
+            }
+            (filled, next) = (false, want.next());
+        } else {
+            filled |= line.contains(char::is_alphanumeric);
+        }
+    }
+    next.is_none() && filled
+}
+
+/// The minimum for a delivered reply: `chars` visible characters, or the headings the task's
+/// `body` asks for. A formatted reply that reports nothing is short and still delivered.
+#[derive(Clone, Copy)]
+pub struct Floor<'a> {
+    pub chars: usize,
+    pub body: &'a str,
+}
+
+impl Floor<'_> {
+    /// Whether `text` meets the minimum. The headings are looked for only in a text under `chars`.
+    pub fn cleared(&self, text: &str) -> bool {
+        visible_len(text) >= self.chars || follows(text, super::task::headings(self.body))
+    }
+}
+
+/// Decides whether a member's `Report` is delivered. `e.text` must already be redacted and
+/// sanitized, since that is the text written and measured.
+pub fn evaluate(e: &Report, floor: Floor) -> Outcome {
     let rejected = |reason: Reason, error: String| Outcome::Rejected {
         reason,
         error,
@@ -36,7 +132,7 @@ pub fn evaluate(e: &Report, min_reply_chars: usize) -> Outcome {
             status: e.status,
         };
     }
-    // With the transport signals: nothing below can turn a declined prompt into a reply.
+    // Checked before the text, so no later check delivers the text of a refusal.
     if e.terminated_by == "refused" {
         return Outcome::Rejected {
             reason: Reason::Refused,
@@ -45,68 +141,80 @@ pub fn evaluate(e: &Report, min_reply_chars: usize) -> Outcome {
         };
     }
     if e.truncated {
-        // One reason, several ceilings. `action` is "none", so the sentence must name the lever
-        // for this one: searches cost input, so they only help a filled context window.
+        // `Truncated` has the `action` "none", so each message says what to change. Fewer searches
+        // shrink the input, so `--max-searches` is named for a full context window.
         let (why, lever) = match e.terminated_by {
             "context_window" => (
                 "the conversation filled the model's context window",
                 "shorten the subject or lower --max-searches",
             ),
             "max_steps" => (
-                "generation was still cut off on the last round it was allowed",
+                "the reply was still cut off on the last round allowed",
                 "raise --max-steps or --max-tokens",
             ),
-            // At the ceiling escalation climbs to: `--max-tokens` cannot go higher.
+            // The member already ran at its highest output limit, so `--max-tokens` cannot help.
             "truncated_at_cap" => (
-                "generation hit the output ceiling and stopped mid-answer",
+                "the reply reached the output limit and was cut off",
                 "lower --effort or shorten the subject",
             ),
             _ => (
-                "generation hit the output ceiling and stopped mid-answer",
+                "the reply reached the output limit and was cut off",
                 REASONING_LEVER,
             ),
         };
         return rejected(Reason::Truncated, format!("{why}; {lever}"));
     }
-    // Ahead of the content checks, since a scratchpad is long enough to clear any floor. Keyed on
-    // the provider's channel, never on the prose.
+    // Before the length check, which long reasoning text passes. Decided by the channel the
+    // provider sent the text on.
     if e.terminated_by == "reasoning_only" {
         return rejected(
             Reason::NoAnswer,
             format!(
-                "model emitted reasoning and no answer after {} round(s); {REASONING_LEVER}",
+                "the model wrote reasoning and no reply after {} round(s); {REASONING_LEVER}",
                 e.rounds
             ),
         );
     }
-    // Our own three stops, ahead of the content checks unless the member published a review
-    // anyway: `Empty`'s "do not retry" is the wrong advice for each, and each names its lever.
+    // The limits bx sets. Without a reply, the rejection names the limit that stopped the member.
     if let Some((reason, why, lever)) = match e.terminated_by {
         _ if e.answered => None,
         "budget" => Some((Reason::Budget, "--max-seconds elapsed", "")),
         "max_usd" => Some((Reason::Cost, "--max-usd reached", "")),
-        // Sized from the steps and searches, not from `--max-tokens`.
+        // The byte limit grows with the steps and the searches. `--max-tokens` leaves it as is.
         "context_budget" => Some((
             Reason::ContextBudget,
-            "conversation outgrew its budget",
+            "conversation outgrew its limit",
             "; raise --max-steps",
         )),
         _ => None,
     } {
         return rejected(reason, format!("{why} after {} round(s){lever}", e.rounds));
     }
-    // Before emptiness, as the one that names a repair. Only when nothing was published and
-    // every attempt errored, at least one past the model's own malformed calls: no search, or
-    // one that found nothing, is not a fault, and a written review stands on `partial_grounding`.
+    // The spending limit was not reached, so "--max-usd reached" would be false here.
+    if !e.answered && e.terminated_by == "unpriced_round" {
+        return rejected(
+            Reason::Unpriced,
+            format!(
+                "round {} reported no price, so --max-usd cannot limit this member",
+                e.rounds
+            ),
+        );
+    }
+    // Before the empty check, because this rejection says what to fix. It applies when there is
+    // no reply, every search failed, and at least one failure was not a malformed request from
+    // the model. A member that replied is delivered with `partial_grounding`.
     if !e.answered
         && e.searches > 0
         && e.search_errors == e.searches
         && e.search_errors > e.malformed
     {
         let why = match e.search_status {
-            Some(429) => "Brave quota exhausted (HTTP 429)".into(),
-            Some(s) => format!("Brave refused the key (HTTP {s}); check BRAVE_SEARCH_API_KEY"),
-            None => "all errored".into(),
+            Some(429) => "Brave Search API quota exhausted (HTTP 429)".into(),
+            Some(402) => "Brave Search API plan out of credit (HTTP 402)".into(),
+            Some(s) => format!(
+                "Brave Search API refused the key or plan (HTTP {s}); check BRAVE_SEARCH_API_KEY"
+            ),
+            None => "all failed".into(),
         };
         return Outcome::Rejected {
             reason: Reason::SearchFailed,
@@ -116,30 +224,21 @@ pub fn evaluate(e: &Report, min_reply_chars: usize) -> Outcome {
     }
     let published = e.text.trim();
     if published.is_empty() {
-        // Out of rounds, not out of words: the step cap is a lever `Empty` cannot name.
+        // `NoAnswer` carries the action "retry", and the message names `--max-steps`.
         if e.terminated_by == "max_steps" {
             return rejected(
                 Reason::NoAnswer,
                 format!("no text after {} round(s); raise --max-steps", e.rounds),
             );
         }
-        return rejected(Reason::Empty, "no text after trim".into());
+        return rejected(Reason::Empty, "the reply is empty".into());
     }
-    // Only what renders counts, a run of whitespace as one, so padding cannot clear the floor.
-    // `sanitize` keeps some invisible characters on purpose.
-    let (seen, _) =
-        published
-            .chars()
-            .filter(|c| !default_ignorable(*c))
-            .fold((0, false), |(n, gap), c| {
-                let ws = c.is_whitespace();
-                (n + usize::from(!(ws && gap)), ws)
-            });
-    if !e.answered || seen < min_reply_chars {
-        // A member whose every round was thinking can arrive here under the bound that stopped
-        // it; the sentence still names the lever.
+    if !e.answered || !floor.cleared(published) {
+        let (rounds, seen) = (e.rounds, visible_len(published));
+        // A member stopped by a limit can hold reasoning text alone. The message then gives the
+        // reasoning advice.
         let lever = if e.draft_reasoning_only {
-            format!("; every round was thinking, never an answer — {REASONING_LEVER}")
+            format!(", all reasoning; {REASONING_LEVER}")
         } else if e.terminated_by == "max_steps" {
             "; raise --max-steps".into()
         } else {
@@ -147,14 +246,11 @@ pub fn evaluate(e: &Report, min_reply_chars: usize) -> Outcome {
         };
         return rejected(
             Reason::NoAnswer,
-            format!(
-                "loop ended after {} rounds with {seen} chars{lever}",
-                e.rounds
-            ),
+            format!("stopped after {rounds} round(s) with {seen} chars{lever}"),
         );
     }
     Outcome::Delivered {
-        // On what failed, not on what found nothing: an empty result is a correct answer.
+        // Set by failed searches. A search that finds nothing is not a failure.
         partial_grounding: e.search_errors > 0,
     }
 }

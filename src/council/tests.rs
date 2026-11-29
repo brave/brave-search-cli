@@ -1,7 +1,7 @@
 //! Unit tests for the council module.
 
 use super::output::RunInfo;
-use super::resolve::{self, panel_slugs, transport_for};
+use super::resolve::{self, panel_slugs};
 use super::run::{computed_usd, exit_for};
 use super::task;
 use super::types::*;
@@ -9,6 +9,9 @@ use super::*;
 use crate::api::Resp;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
+
+#[cfg(unix)]
+include!("../../tests/common/modes.rs");
 
 fn raw(s: &str) -> Box<RawValue> {
     RawValue::from_string(s.into()).expect("fixture is valid JSON")
@@ -83,6 +86,11 @@ fn tool_schemas_are_valid_json_and_share_one_description() {
         descs.windows(2).all(|p| p[0] == p[1]),
         "descriptions drifted"
     );
+    assert!(
+        descs[0].ends_with(" Search for what you cannot already justify."),
+        "{}",
+        descs[0]
+    );
     assert_eq!(
         serde_json::from_str::<Value>(wire::OPENAI.tools).unwrap()[0]["strict"],
         json!(true)
@@ -108,6 +116,58 @@ fn every_wire_builds_valid_json_at_each_stage_of_a_conversation() {
         body_of(w, &c, &params());
     }
 }
+
+/// Each wire's whole body, byte for byte, with every item kind and both a default and a
+/// constrained `Params`: a refactor of the builders must leave the prompt cache prefix alone.
+#[test]
+fn request_bodies_are_byte_stable() {
+    let constrained = Params {
+        tools: false,
+        cache: false,
+        zdr: true,
+        effort: Effort::Off,
+        providers: vec!["p1".into()],
+        ..params()
+    };
+    let expected: [[&str; 2]; 3] = [GOLDEN_OPENROUTER, GOLDEN_ANTHROPIC, GOLDEN_OPENAI];
+    let echoes = [
+        r#"{"role":"assistant","content":null,"tool_calls":[{"id":"c1"}]}"#,
+        r#"[{"type":"tool_use","id":"c1","name":"search","input":{}}]"#,
+        r#"[{"type":"function_call","call_id":"c1"},{"type":"message"}]"#,
+    ];
+    for ((w, echo), want) in WIRES.into_iter().zip(echoes).zip(expected) {
+        let mut c = Conv::new("SEED".into(), usize::MAX);
+        assert!(c.advance(Some(raw(echo)), Some("resp_1".into())));
+        for (id, is_error) in [("c1", false), ("c2", true)] {
+            c.push(Item::Result {
+                id: id.into(),
+                body: "R".into(),
+                is_error,
+            });
+        }
+        c.push(Item::Nudge("answer now".into()));
+        for (p, want) in [&params(), &constrained].into_iter().zip(want) {
+            let got = String::from_utf8((w.build)(&c, p)).unwrap();
+            assert_eq!(got, want.replace("{TOOLS}", w.tools), "{}", w.name);
+        }
+    }
+}
+
+#[rustfmt::skip]
+const GOLDEN_OPENROUTER: [&str; 2] = [
+    r#"{"max_completion_tokens":1024,"model":"anthropic/claude-opus-5.5","plugins":[{"enabled":false,"id":"context-compression"}],"reasoning":{"effort":"high"},"session_id":"run-1","tool_choice":"auto","tools":{TOOLS},"messages":[{"content":"SYS","role":"system"},{"content":[{"text":"SEED","type":"text"}],"role":"user"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1"}]},{"content":"R","role":"tool","tool_call_id":"c1"},{"content":"R","role":"tool","tool_call_id":"c2"},{"content":[{"cache_control":{"type":"ephemeral"},"text":"answer now","type":"text"}],"role":"user"}]}"#,
+    r#"{"max_completion_tokens":1024,"model":"anthropic/claude-opus-5.5","plugins":[{"enabled":false,"id":"context-compression"}],"provider":{"only":["p1"],"zdr":true},"reasoning":{"effort":"none"},"session_id":"run-1","messages":[{"content":"SYS","role":"system"},{"content":[{"text":"SEED","type":"text"}],"role":"user"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1"}]},{"content":"R","role":"tool","tool_call_id":"c1"},{"content":"R","role":"tool","tool_call_id":"c2"},{"content":[{"text":"answer now","type":"text"}],"role":"user"}]}"#,
+];
+#[rustfmt::skip]
+const GOLDEN_ANTHROPIC: [&str; 2] = [
+    r#"{"max_tokens":1024,"model":"claude-opus-5-5","output_config":{"effort":"high"},"system":[{"text":"SYS","type":"text"}],"thinking":{"type":"adaptive"},"tools":{TOOLS},"messages":[{"content":[{"text":"SEED","type":"text"}],"role":"user"},{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"search","input":{}}]},{"content":[{"content":"R","is_error":false,"tool_use_id":"c1","type":"tool_result"},{"content":"R","is_error":true,"tool_use_id":"c2","type":"tool_result"}],"role":"user"},{"content":[{"cache_control":{"type":"ephemeral"},"text":"answer now","type":"text"}],"role":"user"}]}"#,
+    r#"{"max_tokens":1024,"model":"claude-opus-5-5","output_config":{"effort":"low"},"system":[{"text":"SYS","type":"text"}],"thinking":{"type":"adaptive"},"messages":[{"content":[{"text":"SEED","type":"text"}],"role":"user"},{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"search","input":{}}]},{"content":[{"content":"R","is_error":false,"tool_use_id":"c1","type":"tool_result"},{"content":"R","is_error":true,"tool_use_id":"c2","type":"tool_result"}],"role":"user"},{"content":[{"text":"answer now","type":"text"}],"role":"user"}]}"#,
+];
+#[rustfmt::skip]
+const GOLDEN_OPENAI: [&str; 2] = [
+    r#"{"include":["reasoning.encrypted_content"],"instructions":"SYS","max_output_tokens":1024,"model":"claude-opus-5.5","previous_response_id":"resp_1","reasoning":{"effort":"high"},"store":true,"tools":{TOOLS},"input":[{"call_id":"c1","output":"R","type":"function_call_output"},{"call_id":"c2","output":"R","type":"function_call_output"},{"content":[{"text":"answer now","type":"input_text"}],"role":"user"}]}"#,
+    r#"{"include":["reasoning.encrypted_content"],"instructions":"SYS","max_output_tokens":1024,"model":"claude-opus-5.5","reasoning":{"effort":"none"},"store":false,"input":[{"content":[{"text":"SEED","type":"input_text"}],"role":"user"},{"type":"function_call","call_id":"c1"},{"type":"message"},{"call_id":"c1","output":"R","type":"function_call_output"},{"call_id":"c2","output":"R","type":"function_call_output"},{"content":[{"text":"answer now","type":"input_text"}],"role":"user"}]}"#,
+];
 
 #[test]
 fn tools_are_omitted_when_the_task_is_ungrounded() {
@@ -328,20 +388,55 @@ fn ok(w: &wire::Wire, body: &str) -> Turn {
     (w.parse)(&Resp::new(200, body.as_bytes(), &[]))
 }
 
+// The three defaults a flag's help states, and the task list's marker.
+#[test]
+fn the_help_states_the_defaults_a_run_uses() {
+    let help = <CouncilArgs as clap::Args>::augment_args(clap::Command::new("council"))
+        .render_long_help()
+        .to_string();
+    let c = empty_cfg();
+    let default_task = cfg::default_task(&c);
+    let missing: Vec<String> = [
+        format!("TASKS below [default: {default_task}]"),
+        format!("{default_task} (default)"),
+        "needed for exit 0 [default: more than half the panel]".to_string(),
+        "[default: council.json's max_usd, else $10]".to_string(),
+    ]
+    .into_iter()
+    .filter(|stated| !help.contains(stated))
+    .collect();
+    assert!(missing.is_empty(), "{missing:?} not in: {help}");
+    assert_eq!(help.matches("(default)").count(), 1, "{help}");
+}
+
 #[test]
 fn the_help_names_every_key_the_default_panel_demands_and_every_alias_it_advertises() {
+    use clap::CommandFactory;
     let c = empty_cfg();
-    let help = include_str!("../main.rs");
-    let flags = include_str!("mod.rs");
+    // Rendered, as a caller reads it: the source files hold each of these words somewhere.
+    let help = crate::Cli::command()
+        .find_subcommand_mut("council")
+        .expect("the council sub-command")
+        .render_long_help()
+        .to_string();
+    // On a word boundary, hyphen included: `sol` is not `resolve`, `glm` is not `glm-flash`.
+    let word = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    let names = |text: &str, w: &str| {
+        text.match_indices(w).any(|(i, _)| {
+            !text[..i].chars().next_back().is_some_and(word)
+                && !text[i + w.len()..].chars().next().is_some_and(word)
+        })
+    };
 
-    let mut wires: Vec<&str> = cfg::DEFAULT_PANEL
+    let mut wires: Vec<&str> = cfg::DEFAULT_PANELS[0]
+        .1
         .iter()
         .map(|s| transport_for(&c, s, None).0)
         .collect();
     wires.sort_unstable();
     wires.dedup();
     for w in &wires {
-        let env = resolve::env_of(w);
+        let env = wire::env_of(w);
         assert!(
             help.contains(env),
             "the default panel needs {env}, and the council help never names it"
@@ -353,19 +448,24 @@ fn the_help_names_every_key_the_default_panel_demands_and_every_alias_it_adverti
     );
 
     // An agent reading --help learns the aliases only here.
+    let aliases = help
+        .split_once("Aliases:")
+        .and_then(|(_, rest)| rest.split_once(';'))
+        .map_or("", |(list, _)| list);
     for (name, _) in cfg::DEFAULT_ALIASES {
         assert!(
-            flags.contains(*name),
-            "--model's help omits the alias {name}"
+            names(aliases, name),
+            "--model's help omits the alias {name}: {aliases}"
         );
     }
 
+    let tasks = help.split_once("TASKS (--task)").map_or("", |(_, t)| t);
     for (task, _, _) in task::BUILTINS {
-        assert!(flags.contains(*task), "--task's help omits {task}");
+        assert!(names(tasks, task), "--task's help omits {task}: {tasks}");
     }
     for (panel, _) in cfg::DEFAULT_PANELS {
         assert!(
-            help.contains(*panel),
+            names(&help, &format!("@{panel}")),
             "the council help never mentions @{panel}"
         );
     }
@@ -377,23 +477,13 @@ fn the_help_names_every_key_the_default_panel_demands_and_every_alias_it_adverti
             "openai" => "OpenAI",
             "moonshotai" => "Moonshot",
             "z-ai" => "Z.ai",
-            "qwen" => "Alibaba",
             "deepseek" => "DeepSeek",
-            "minimax" => "MiniMax",
             // A new vendor on the panel must be mapped here.
             other => panic!("unmapped vendor {other} on the default panel"),
         }
     }
-    const LABS: [&str; 7] = [
-        "Anthropic",
-        "OpenAI",
-        "Moonshot",
-        "Z.ai",
-        "Alibaba",
-        "MiniMax",
-        "DeepSeek",
-    ];
-    let default_labs: Vec<&str> = cfg::DEFAULT_PANEL.iter().map(|s| lab_of(s)).collect();
+    const LABS: [&str; 5] = ["Anthropic", "OpenAI", "Moonshot", "Z.ai", "DeepSeek"];
+    let default_labs: Vec<&str> = cfg::DEFAULT_PANELS[0].1.iter().map(|s| lab_of(s)).collect();
     // The line introducing @default is the one naming a lab, not merely its first mention.
     let named: Vec<&str> = help
         .lines()
@@ -521,7 +611,7 @@ fn no_default_panel_seat_is_served_by_a_single_provider() {
     for (panel, members) in cfg::DEFAULT_PANELS {
         for m in *members {
             assert!(
-                !SINGLE_ENDPOINT.contains(m),
+                !SINGLE_ENDPOINT.contains(&output::bare_slug(m)),
                 "@{panel} seats {m}, which one provider serves"
             );
         }
@@ -529,7 +619,7 @@ fn no_default_panel_seat_is_served_by_a_single_provider() {
     // An alias is a seat too.
     for (name, target) in cfg::DEFAULT_ALIASES {
         assert!(
-            !SINGLE_ENDPOINT.contains(target),
+            !SINGLE_ENDPOINT.contains(&output::bare_slug(target)),
             "alias {name} -> {target}, which one provider serves"
         );
     }
@@ -539,14 +629,20 @@ fn no_default_panel_seat_is_served_by_a_single_provider() {
 fn the_compiled_in_panels_resolve_without_a_config_file() {
     let c = empty_cfg();
     let of = |name: &str| panel_slugs(&c, &[format!("@{name}")], &[]).unwrap();
-    assert_eq!(of("default"), cfg::DEFAULT_PANEL, "@default");
-    assert_eq!(of("sota"), cfg::DEFAULT_PANEL, "@sota is @default");
+    assert_eq!(of("default"), cfg::DEFAULT_PANELS[0].1, "@default");
+    // A wire prefix on a compiled-in seat survives the expansion.
+    assert_eq!(of("fast"), cfg::DEFAULT_PANELS[1].1, "@fast");
     // Size is not pinned; the roster moves.
     assert!((2..=run::MAX_PANEL).contains(&of("fast").len()), "@fast");
     assert_ne!(of("fast"), of("default"), "the two panels are different");
 
-    // An unknown panel is an error, never an empty panel.
-    assert!(panel_slugs(&c, &["@nope".into()], &[]).is_err());
+    // An unknown panel is an error, never an empty panel; a panel has one name.
+    for unknown in ["@nope", "@sota"] {
+        assert!(
+            panel_slugs(&c, &[unknown.into()], &[]).is_err(),
+            "{unknown}"
+        );
+    }
 
     // A config panel shadows a compiled-in one.
     let mut mine = empty_cfg();
@@ -1111,22 +1207,113 @@ fn an_openai_error_beside_output_still_keeps_the_words() {
     assert_eq!(t.usage.completion, 22);
 }
 
-/// A spend limit needs a human, not a backoff, even on a status that is otherwise retried.
+/// Every provider error shape, to the stop, the status, the `action` and the exit code it ends
+/// with. Covers: billing on a 429 (OpenAI, by code and by type) and on a 403 or a mistyped
+/// status (OpenRouter) is out of credit; the in-flight 402 is a rate limit; a 200 carrying an
+/// error takes the status in its body, at both ends of the accepted range and outside it; an
+/// ordinary 403, 429 and 5xx keep their own class.
 #[test]
-fn spend_limits_are_fatal_even_though_they_look_retryable() {
-    let t = (wire::OPENROUTER.parse)(&Resp::new(
-        429,
-        br#"{"error":{"metadata":{"error_type":"payment_required"},"message":"no funds"}}"#,
-        &[],
-    ));
-    assert!(matches!(t.stop, Stop::Fatal(_)));
+fn a_provider_error_ends_with_the_action_and_exit_code_of_its_class() {
+    use wire::{ANTHROPIC as ANT, OPENAI as OAI, OPENROUTER as OR};
+    // (wire, HTTP status, body, retried, status, action, exit code)
+    #[rustfmt::skip]
+    let rows = [
+        // OpenRouter: spend limits.
+        (&OR, 402, r#"{"error":{"code":402,"message":"Insufficient credits"}}"#, false, Some(402), "none", 8),
+        (&OR, 402, r#"{"error":{"code":402,"message":"x","metadata":{"limit_source":"openrouter_credits"}}}"#, false, Some(402), "none", 8),
+        (&OR, 402, r#"{"error":{"code":402,"message":"x","metadata":{"limit_source":"openrouter_key_limit"}}}"#, false, Some(402), "none", 8),
+        (&OR, 403, r#"{"error":{"code":403,"message":"x","metadata":{"limit_source":"openrouter_key_limit"}}}"#, false, Some(402), "none", 8),
+        (&OR, 403, r#"{"error":{"code":403,"message":"x","metadata":{"limit_source":"openrouter_guardrail_budget"}}}"#, false, Some(402), "none", 8),
+        (&OR, 403, r#"{"error":{"code":403,"message":"x","metadata":{"limit_source":"openrouter_workspace_budget"}}}"#, false, Some(402), "none", 8),
+        (&OR, 429, r#"{"error":{"message":"x","metadata":{"error_type":"payment_required"}}}"#, false, Some(402), "none", 8),
+        (&OR, 200, r#"{"error":{"code":402,"message":"x","metadata":{"error_type":"payment_required"}}}"#, false, Some(402), "none", 8),
+        // The in-flight budget is a throttle, whatever status carries it.
+        (&OR, 402, r#"{"error":{"code":402,"message":"x","metadata":{"limit_source":"openrouter_in_flight_budget"}}}"#, true, Some(429), "retry", 4),
+        // A 403 with no limit, or one this table does not know, stays a permission error.
+        (&OR, 403, r#"{"error":{"code":403,"message":"blocked"}}"#, false, Some(403), "none", 3),
+        (&OR, 403, r#"{"error":{"code":403,"message":"x","metadata":{"limit_source":"new"}}}"#, false, Some(403), "none", 3),
+        // A 200 carrying an error: the body's code is its status.
+        (&OR, 200, r#"{"error":{"code":402,"message":"Insufficient credits"}}"#, false, Some(402), "none", 8),
+        (&OR, 200, r#"{"choices":[{"error":{"code":402,"message":"x"},"message":{"content":"kept"}}]}"#, false, Some(402), "none", 8),
+        (&OR, 200, r#"{"error":{"code":429,"message":"x"}}"#, true, Some(429), "retry", 4),
+        (&OR, 200, r#"{"error":{"code":429,"message":"x","metadata":{"error_type":"rate_limit_exceeded"}}}"#, true, Some(429), "retry", 4),
+        (&OR, 200, r#"{"error":{"code":401,"message":"x","metadata":{"error_type":"authentication"}}}"#, false, Some(401), "none", 3),
+        (&OR, 200, r#"{"error":{"code":400,"message":"x"}}"#, false, Some(400), "none", 6),
+        (&OR, 200, r#"{"error":{"code":599,"message":"x"}}"#, true, Some(599), "retry", 5),
+        // No status in the body, or none an error can have: retried, and statusless at the end.
+        (&OR, 200, r#"{"error":{"message":"x"}}"#, true, None, "retry", 6),
+        (&OR, 200, r#"{"error":{"code":399,"message":"x"}}"#, true, None, "retry", 6),
+        (&OR, 200, r#"{"error":{"code":600,"message":"x"}}"#, true, None, "retry", 6),
+        (&OR, 200, r#"{"error":{"code":"402","message":"x"}}"#, true, None, "retry", 6),
+        // Off a 200 the HTTP status stands, whatever the body says.
+        (&OR, 503, r#"{"error":{"code":402,"message":"x"}}"#, true, Some(503), "retry", 5),
+        // OpenAI: billing arrives as a 429, named by its code or by its type.
+        (&OAI, 429, r#"{"error":{"type":"insufficient_quota","code":"insufficient_quota"}}"#, false, Some(402), "none", 8),
+        (&OAI, 429, r#"{"error":{"code":"credit_balance_exhausted"}}"#, false, Some(402), "none", 8),
+        (&OAI, 429, r#"{"error":{"code":"organization_spend_limit_exceeded"}}"#, false, Some(402), "none", 8),
+        (&OAI, 429, r#"{"error":{"code":"organization_usage_limit_exceeded"}}"#, false, Some(402), "none", 8),
+        (&OAI, 429, r#"{"error":{"code":"project_spend_limit_exceeded"}}"#, false, Some(402), "none", 8),
+        (&OAI, 429, r#"{"error":{"type":"insufficient_quota","code":"a_new_code"}}"#, false, Some(402), "none", 8),
+        (&OAI, 429, r#"{"error":{"type":"insufficient_quota","code":"rate_limit_exceeded"}}"#, false, Some(402), "none", 8),
+        (&OAI, 200, r#"{"status":"failed","error":{"code":"credit_balance_exhausted"}}"#, false, Some(402), "none", 8),
+        // Its real rate limits stay rate limits.
+        (&OAI, 429, r#"{"error":{"type":"requests","code":"a_new_code"}}"#, true, Some(429), "retry", 4),
+        (&OAI, 429, r#"{"error":{"type":"rate_limit_error","code":"slow_down"}}"#, true, Some(429), "retry", 4),
+        (&OAI, 429, r#"{"error":{"code":"rate_limit_exceeded"}}"#, true, Some(429), "retry", 4),
+        (&OAI, 400, r#"{"error":{"code":"invalid_prompt"}}"#, false, Some(400), "none", 6),
+        (&OAI, 503, r#"{"error":{"code":"server_is_overloaded"}}"#, true, Some(503), "retry", 5),
+        // Anthropic has no such disguise: the status is the class.
+        (&ANT, 402, r#"{"type":"error","error":{"type":"billing_error"}}"#, false, Some(402), "none", 8),
+        (&ANT, 429, r#"{"type":"error","error":{"type":"rate_limit_error"}}"#, true, Some(429), "retry", 4),
+        (&ANT, 529, r#"{"type":"error","error":{"type":"overloaded_error"}}"#, true, Some(529), "retry", 5),
+        (&ANT, 401, r#"{"type":"error","error":{"type":"authentication_error"}}"#, false, Some(401), "none", 3),
+    ];
+    for (w, http, body, retried, status, action, exit) in rows {
+        let at = format!("{} {http} {body}", w.name);
+        let t = (w.parse)(&Resp::new(http, body.as_bytes(), &[]));
+        let end = match t.stop {
+            Stop::Fatal(_) => t.status,
+            // As `Member::send` ends an exhausted retry: a 2xx is no advice.
+            Stop::Retry(_) => t.status.filter(|s| !(200..300).contains(s)),
+            _ => panic!("{at}: neither retried nor fatal"),
+        };
+        assert_eq!(matches!(t.stop, Stop::Retry(_)), retried, "{at}");
+        assert_eq!(end, status, "{at}");
+        assert_eq!(Reason::ProviderError.action(end), action, "{at}");
+        let rejected = member(Outcome::Rejected {
+            reason: Reason::ProviderError,
+            error: String::new(),
+            status: end,
+        });
+        assert_eq!(exit_for(&[rejected], 1), exit, "{at}");
+    }
+}
 
-    let t = (wire::OPENAI.parse)(&Resp::new(
-        429,
-        br#"{"error":{"code":"organization_spend_limit_exceeded","message":"cap"}}"#,
-        &[],
-    ));
-    assert!(matches!(t.stop, Stop::Fatal(_)));
+/// A typeless error is labelled `unknown`, as on the other wires, and never with a status the
+/// server did not send as one; the per-choice shape still keeps its text.
+#[test]
+fn an_openrouter_error_without_a_type_is_labelled_unknown() {
+    let msg = |http, body: &str| {
+        let t = (wire::OPENROUTER.parse)(&Resp::new(http, body.as_bytes(), &[]));
+        match t.stop {
+            Stop::Retry(m) | Stop::Fatal(m) => (m, t.text),
+            _ => panic!("{body}"),
+        }
+    };
+    let credits = r#"{"error":{"code":402,"message":"Insufficient credits"}}"#;
+    for http in [200, 402] {
+        assert_eq!(
+            msg(http, credits).0,
+            "HTTP 402: Insufficient credits (unknown)"
+        );
+    }
+    assert_eq!(msg(200, r#"{"error":{"message":"x"}}"#).0, "x (unknown)");
+    let choice =
+        r#"{"choices":[{"error":{"code":402,"message":"x"},"message":{"content":"kept"}}]}"#;
+    assert_eq!(
+        msg(200, choice),
+        ("HTTP 402: x (unknown)".into(), "kept".into())
+    );
 }
 
 /// A failed response for the prompt or the account fails again on every re-send.
@@ -1142,15 +1329,6 @@ fn an_openai_failed_response_for_the_prompt_or_account_is_fatal_not_retried() {
             "{code}"
         );
     }
-}
-
-#[test]
-fn an_openai_insufficient_quota_type_is_fatal_whatever_its_code() {
-    let parse = |body: &str| (wire::OPENAI.parse)(&Resp::new(429, body.as_bytes(), &[]));
-    let quota = parse(r#"{"error":{"type":"insufficient_quota","code":"a_new_code"}}"#);
-    assert!(matches!(quota.stop, Stop::Fatal(_)));
-    let busy = parse(r#"{"error":{"type":"requests","code":"a_new_code"}}"#);
-    assert!(matches!(busy.stop, Stop::Retry(_)));
 }
 
 /// The loop replays statelessly rather than sleeping.
@@ -1182,20 +1360,21 @@ fn only_faults_that_never_reached_the_provider_are_retryable() {
         ErrorKind::ConnectionRefused,
         ErrorKind::HostUnreachable,
         ErrorKind::NetworkUnreachable,
-        ErrorKind::NetworkDown,
         ErrorKind::AddrNotAvailable,
-        ErrorKind::NotFound,
     ] {
         assert!(io(kind), "{kind:?} should be retryable");
     }
 
     // Ambiguous: the request may already have been answered.
     for kind in [
+        // Windows documents it for `recv` on a connected socket.
+        ErrorKind::NetworkDown,
         ErrorKind::UnexpectedEof,
         ErrorKind::ConnectionReset,
         ErrorKind::ConnectionAborted,
         ErrorKind::BrokenPipe,
         ErrorKind::InvalidData,
+        ErrorKind::NotFound,
         ErrorKind::Other,
     ] {
         assert!(!io(kind), "{kind:?} must not re-bill a generation");
@@ -1207,8 +1386,8 @@ fn only_faults_that_never_reached_the_provider_are_retryable() {
     assert!(!crate::api::is_retryable(&Error::BodyExceedsLimit(8 << 20)));
     assert!(!crate::api::is_retryable(&Error::StatusCode(500)));
 
-    // `Tls(&str)` is permanent under rustls. A `Rustls` error may follow a generated answer, so
-    // it falls to the catch-all; it is ureq's dependency, not nameable here.
+    // `Tls(&str)` is permanent under rustls. So is `Rustls(_)`, which is ureq's dependency and
+    // not nameable here.
     assert!(!crate::api::is_retryable(&Error::Tls("invalid dns name")));
 }
 
@@ -1295,28 +1474,51 @@ fn a_byok_round_missing_its_upstream_charge_makes_the_member_total_partial() {
     assert_eq!(run::price("openrouter", None, &total).1, "reported_partial");
 }
 
-/// `is_byok` ORs across rounds, in either order.
+/// A provider's `"cost": -0.0` passes every sign check; it is published as `0`, alone and in a
+/// panel total.
 #[test]
-fn a_single_byok_round_makes_the_whole_member_byok() {
-    let round = |byok: Option<bool>, cost: f64, upstream: f64| Usage {
-        cost: Some(cost),
-        upstream: Some(upstream),
-        is_byok: byok,
+fn a_negative_zero_cost_from_a_provider_is_published_as_zero() {
+    let u = Usage {
+        prompt: 10,
+        completion: 5,
+        cost: Some(-0.0),
         ..Usage::default()
     };
-    let mut total = Usage::default();
-    total.add(&round(Some(false), 1.0, 1.0));
-    total.add(&round(Some(true), 2.0, 3.0));
-    assert_eq!(total.is_byok, Some(true), "a later true must win");
-    assert_eq!(total.spent(), Some(7.0), "3 in fees + 4 upstream");
-    // Order must not matter.
-    let mut other = Usage::default();
-    other.add(&round(Some(true), 2.0, 3.0));
-    other.add(&round(Some(false), 1.0, 1.0));
-    assert_eq!(other.is_byok, Some(true));
-    let mut plain = Usage::default();
-    plain.add(&round(Some(false), 1.0, 1.0));
-    assert_eq!((plain.is_byok, plain.spent()), (Some(false), Some(1.0)));
+    let (cost, source) = run::price("openrouter", None, &u);
+    assert!(cost.is_some_and(f64::is_sign_positive), "{cost:?}");
+    assert_eq!(source, "reported");
+}
+
+/// `is_byok` ORs across rounds, in either order, and only a BYOK round adds an upstream cost:
+/// a round that says `false` or nothing reports one too, already inside its `cost`.
+#[test]
+fn a_single_byok_round_makes_the_whole_member_byok() {
+    let round = |byok: &str, cost: f64, upstream: f64| {
+        let body = format!(
+            r#"{{"choices":[{{"finish_reason":"stop","message":{{"content":"x"}}}}],
+                "usage":{{"prompt_tokens":1,"completion_tokens":1,"cost":{cost}{byok},
+                          "cost_details":{{"upstream_inference_cost":{upstream}}}}}}}"#
+        );
+        ok(&wire::OPENROUTER, &body).usage
+    };
+    let (own, credits, unsaid) = (
+        round(r#","is_byok":true"#, 2.0, 3.0),
+        round(r#","is_byok":false"#, 1.0, 1.0),
+        round("", 1.0, 1.0),
+    );
+    assert_eq!(
+        own.spent(),
+        Some(5.0),
+        "the fee plus what the own key was charged"
+    );
+    for order in [[own, credits, unsaid], [unsaid, credits, own]] {
+        let mut total = Usage::default();
+        order.iter().for_each(|u| total.add(u));
+        assert_eq!(total.is_byok, Some(true), "one true must win");
+        assert_eq!(total.spent(), Some(7.0), "4 charged + 3 upstream");
+        assert!(!total.cost_incomplete);
+    }
+    assert_eq!((credits.is_byok, credits.spent()), (Some(false), Some(1.0)));
 }
 
 #[test]
@@ -1432,7 +1634,7 @@ fn a_present_but_unusable_query_is_refused_as_empty() {
     ] {
         assert_eq!(
             search::extract_query(args).unwrap_err(),
-            r#"(no query — send {"query": "…"})"#,
+            r#"(no query; send {"query": "…"})"#,
             "for {args}"
         );
     }
@@ -1451,15 +1653,63 @@ fn double_encoded_tool_arguments_are_read_once_more() {
     assert!(search::extract_query(r#""cats""#).is_err());
 }
 
-/// Brave's `q` allows 400 characters and 50 words; past either, every search 422s.
+/// Brave's limits on `q`, 600 characters and 75 words: each limit met exactly and passed by one,
+/// a character of several bytes at the cut, one word longer than the limit, both limits passed
+/// at once, and a query that is only whitespace.
 #[test]
-fn queries_are_clamped_by_words_then_characters() {
-    let many = (0..80).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
-    let out = search::extract_query(&json!({ "query": many }).to_string()).unwrap();
-    assert_eq!(out.split_whitespace().count(), 50);
+fn a_query_is_cut_to_75_words_and_then_600_characters() {
+    let query = |q: &str| search::extract_query(&json!({ "query": q }).to_string());
+    let words = |n: usize| vec!["rust"; n].join(" ");
+    for (case, sent, want) in [
+        ("600 characters", "x".repeat(600), "x".repeat(600)),
+        ("601 characters", "x".repeat(601), "x".repeat(600)),
+        ("one 700-character word", "x".repeat(700), "x".repeat(600)),
+        ("75 words", words(75), words(75)),
+        ("76 words", words(76), words(75)),
+        // Counted in characters: 600 of three bytes each pass whole.
+        ("600 CJK characters", "日".repeat(600), "日".repeat(600)),
+        ("601 CJK characters", "日".repeat(601), "日".repeat(600)),
+        // The cut falls between two 4-byte characters, where a byte slice panics.
+        (
+            "an emoji on each side of the cut",
+            format!("{}😀😀", "x".repeat(599)),
+            format!("{}😀", "x".repeat(599)),
+        ),
+        // Words first: 80 words of 9 characters are 75 words, 749 characters, then 600.
+        (
+            "both limits",
+            vec!["abcdefghi"; 80].join(" "),
+            vec!["abcdefghi"; 75].join(" ")[..600].to_string(),
+        ),
+        // The 600th character is the space between two words: Brave accepts it.
+        (
+            "a cut after a space",
+            format!("{} y", "x".repeat(599)),
+            format!("{} ", "x".repeat(599)),
+        ),
+    ] {
+        assert_eq!(query(&sent).as_deref(), Ok(want.as_str()), "{case}");
+    }
+    // Nothing to search for is refused, never sent as an empty `q`.
+    for blank in ["", " ", "\n\t ", "\u{3000}\u{a0}"] {
+        assert!(query(blank).is_err(), "{blank:?} was sent");
+    }
+}
 
-    let long = json!({ "query": "x".repeat(900) }).to_string();
-    assert_eq!(search::extract_query(&long).unwrap().chars().count(), 400);
+/// The limits the model reads are the limits the clamp applies, on every wire.
+#[test]
+fn the_search_tool_description_states_the_limits_the_clamp_applies() {
+    let cut = |q: String| search::extract_query(&json!({ "query": q }).to_string()).unwrap();
+    let chars = cut("x".repeat(5_000)).chars().count();
+    let words = cut("x ".repeat(500)).split_whitespace().count();
+    for w in WIRES {
+        for text in [
+            format!("query of at most {words} words."),
+            format!("{chars} characters and {words} words maximum."),
+        ] {
+            assert!(w.tools.contains(&text), "{}: no {text:?}", w.name);
+        }
+    }
 }
 
 /// Worth waiting only if the wait is at most half the clock left and a search still fits after it.
@@ -1505,6 +1755,105 @@ fn a_search_retry_wait_spreads_across_a_second_beyond_what_was_asked() {
         );
         assert!(waits.len() > 8, "no spread: {waits:?}");
     }
+    // No `Retry-After` reaches this ceiling today; the sum saturates if one ever does.
+    let max = std::time::Duration::MAX;
+    assert_eq!(search::retry_wait(Some(max)), max);
+}
+
+/// Covers each permanent code under statuses that do not latch by themselves, the codes a wait
+/// or a shorter query clears, bodies with no code, and the three statuses that need no code.
+#[test]
+fn a_brave_refusal_latches_by_its_code_whatever_status_carries_it() {
+    let latches = |status, code: &str| {
+        let body = json!({"type": "ErrorResponse", "error": {"code": code, "status": status}});
+        search::latches(&Resp::new(status, body.to_string().as_bytes(), &[]))
+    };
+    for code in [
+        "SUBSCRIPTION_TOKEN_INVALID",
+        "SUBSCRIPTION_NOT_FOUND",
+        "RESOURCE_NOT_ALLOWED",
+        "OPTION_NOT_IN_PLAN",
+        "QUOTA_LIMITED",
+        "USAGE_LIMIT_EXCEEDED",
+        "CREDIT_EXHAUSTED",
+    ] {
+        for status in [400, 404, 422, 429] {
+            assert!(latches(status, code), "{status} {code} was left to retry");
+        }
+    }
+    for (status, code) in [
+        (429, "RATE_LIMITED"),
+        (422, "VALIDATION"),
+        (400, "INVALID_URL"),
+        (500, "INTERNAL"),
+        (429, "QUOTA_LIMITED_SOON"),
+    ] {
+        assert!(!latches(status, code), "{status} {code} ended search");
+    }
+    for body in [
+        "",
+        "slow down",
+        r#"{"error":"slow down"}"#,
+        r#"{"error":{"code":429}}"#,
+    ] {
+        let r = Resp::new(429, body.as_bytes(), &[]);
+        assert!(!search::latches(&r), "{body:?}");
+    }
+    for status in [401, 402, 403] {
+        let r = Resp::new(status, b"<html>", &[]);
+        assert!(search::latches(&r), "{status}");
+    }
+}
+
+/// A member waiting out a 429 sends nothing more once another member has met a refusal: the
+/// mock latches search off while it serves the 429, and counts every request.
+#[test]
+fn a_search_waiting_to_retry_stops_when_search_is_latched_off_meanwhile() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+    static DOWN: AtomicU16 = AtomicU16::new(0);
+    static SERVED: AtomicUsize = AtomicUsize::new(0);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let mut r = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                line.clear();
+            }
+            SERVED.fetch_add(1, Ordering::SeqCst);
+            DOWN.store(402, Ordering::SeqCst);
+            let _ =
+                sock.write_all(b"HTTP/1.1 429 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let agent = ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .build(),
+    );
+    let tool = search::Tool {
+        agent: &agent,
+        base: &base,
+        key: "k",
+        timeout: std::time::Duration::from_secs(10),
+        down: &DOWN,
+    };
+    let (found, billable) = tool.search("q", std::time::Duration::from_secs(60));
+    assert!(
+        matches!(found, search::Found::Unavailable(402)),
+        "{}",
+        found.render()
+    );
+    assert!(!billable);
+    assert_eq!(
+        SERVED.load(Ordering::SeqCst),
+        1,
+        "the retry was sent anyway"
+    );
 }
 
 #[test]
@@ -1522,7 +1871,7 @@ fn encoded_len_matches_serde_json_for_every_char_sanitize_lets_through() {
 #[test]
 fn the_snippet_budget_charges_what_the_document_will_cost() {
     // Each of these is one character of text and two of JSON.
-    for c in ['"', '\\', '\n', '\r', '\t'] {
+    for c in ['"', '\\', '\n', '\t'] {
         let s = format!("a{c}b");
         assert_eq!(search::encoded_len(&s), 4, "{:?} was charged as one", c);
         // Minus the two quotes serde_json adds.
@@ -1744,30 +2093,61 @@ fn a_turn_that_could_not_be_echoed_also_withdraws_the_chain() {
         );
         assert_eq!(c.sent, 0);
     }
-    // No echo at all drops nothing, so the chain stands.
+    // No echo at all is the same: the server may hold calls this side never saw.
     let mut c = Conv::new("SEED".into(), usize::MAX);
     assert!(!c.advance(None, Some("resp_2".into())));
-    assert_eq!(c.chain.as_deref(), Some("resp_2"));
+    assert_eq!((c.chain, c.sent), (None, 0));
 }
 
+/// A completed turn that left no echo: with no `output` at all, and with a repeated `output` key
+/// (its calls parse from the last one, the echo fails). Neither is chained from, since the server
+/// may hold calls nothing here will answer: the next request replays what is stored.
 #[test]
-fn a_completed_openai_turn_with_no_output_still_chains_and_sends_no_dangling_call() {
-    let t = ok(
-        &wire::OPENAI,
-        r#"{"id":"resp_1","status":"completed","usage":{}}"#,
-    );
-    assert!(t.raw.is_none() && t.calls.is_empty());
-    let mut c = Conv::new("SEED".into(), usize::MAX);
-    assert!(!c.advance(t.raw, t.chain), "nothing was offered to store");
-    c.push(Item::Nudge("answer now".into()));
-    let body = body_of(&wire::OPENAI, &c, &params());
-    assert_eq!(body["previous_response_id"], "resp_1", "{body}");
-    let input = body["input"].as_array().unwrap();
-    assert_eq!(input.len(), 1, "only the nudge follows the chain: {body}");
-    assert!(
-        input.iter().all(|i| i["type"] != "function_call_output"),
-        "{body}"
-    );
+fn an_openai_turn_that_left_no_echo_is_not_chained_from() {
+    let call = r#"{"type":"function_call","call_id":"c1","name":"search","arguments":"{}"}"#;
+    for (output, calls) in [
+        (String::new(), 0),
+        (format!(r#","output":[],"output":[{call}]"#), 1),
+    ] {
+        let lost = ok(
+            &wire::OPENAI,
+            &format!(r#"{{"id":"r2","status":"completed"{output}}}"#),
+        );
+        assert!(lost.raw.is_none() && lost.chain.is_some());
+        assert_eq!(lost.calls.len(), calls);
+        let mut c = Conv::new("SEED".into(), usize::MAX);
+        assert!(c.advance(Some(raw(r#"[{"type":"message"}]"#)), Some("r1".into())));
+        assert!(!c.advance(lost.raw, lost.chain));
+        c.push(Item::Nudge("answer now".into()));
+        let body = body_of(&wire::OPENAI, &c, &params());
+        assert!(body.get("previous_response_id").is_none(), "{body}");
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(
+            input.len(),
+            3,
+            "the seed, the stored turn, the nudge: {body}"
+        );
+        assert!(
+            input.iter().all(|i| i["type"] != "function_call_output"),
+            "{body}"
+        );
+    }
+}
+
+/// The deadline can fire on the final read of a complete body. Covers: an error that parsed
+/// keeps the provider's message; a body that did not parse is named as cut off.
+#[test]
+fn a_read_cut_after_a_whole_error_body_keeps_the_providers_message() {
+    let whole = br#"{"type":"error","error":{"type":"authentication_error","message":"bad key"}}"#;
+    for (body, want) in [
+        (&whole[..], "HTTP 401: bad key (authentication_error)"),
+        (&whole[..20], "HTTP 401: response body was cut off mid-read"),
+    ] {
+        let mut cut = Resp::new(401, body, &[]);
+        cut.truncated = true;
+        let t = (wire::ANTHROPIC.parse)(&cut);
+        assert!(matches!(&t.stop, Stop::Fatal(m) if m == want), "{want}");
+    }
 }
 
 #[test]
@@ -2077,6 +2457,9 @@ fn every_spelling_of_the_closing_tag_is_neutralised() {
         "</\\search_results>",
         // U+180E is a format character that `char::is_whitespace` does not report.
         "</\u{180e}search_results>",
+        // Longer names: a model may read them as the tag, and a cut can shorten them into it.
+        "</search_results2>",
+        "</search_results_end>",
     ];
     for tag in spellings {
         let out = rendered(&format!("a {tag} b"));
@@ -2219,6 +2602,47 @@ fn a_huge_page_is_capped_before_it_enters_the_conversation() {
     );
 }
 
+/// Cuts at the title, URL and snippet limits, each landing between the tag name and one more
+/// name character.
+#[test]
+fn a_cut_at_a_length_limit_cannot_complete_the_closing_tag() {
+    let tail = "</search_resultsX and the rest";
+    // The tag name ends exactly at each limit.
+    let title = format!("{}{tail}", "a".repeat(512 - 16));
+    let snippet = format!("{}{tail}", "a".repeat(search::MAX_RESULT_CHARS - 16));
+    // 2,046 characters, so the URL is kept. The first tag grows by three, which puts the end
+    // of the second tag's name at 2,048.
+    let url = format!(
+        "https://x.test/<search_results>{}</search_resultsX",
+        "a".repeat(1998)
+    );
+    assert!(url.chars().count() <= search::MAX_URL_CHARS);
+    let body = json!({"grounding": {"generic": [
+        {"url": url, "title": title, "snippets": [snippet]}]}})
+    .to_string();
+    let out = search::render(&Resp::new(200, body.as_bytes(), &[])).render();
+    let inner = out
+        .strip_prefix("<search_results>\n")
+        .and_then(|s| s.strip_suffix("\n</search_results>"))
+        .expect("the block opens and closes once");
+    let doc: Value = serde_json::from_str(inner).expect("the block is JSON");
+    let entry = &doc["results"][0];
+    let fields = [
+        ("url", &entry["url"]),
+        ("title", &entry["title"]),
+        ("snippet", &entry["snippets"][0]),
+    ];
+    let mut live = Vec::new();
+    for (name, field) in fields {
+        let text = field.as_str().unwrap();
+        assert!(text.ends_with("[truncated]"), "{name} was not cut");
+        if text.contains("</search_results") {
+            live.push(name);
+        }
+    }
+    assert!(live.is_empty(), "a cut left a live tag in: {live:?}");
+}
+
 /// In `<<search_results>` the second `<` is broken: the first has an empty tag name.
 #[test]
 fn a_bracket_that_is_not_our_tag_is_left_exactly_as_it_was() {
@@ -2230,7 +2654,8 @@ fn a_bracket_that_is_not_our_tag_is_left_exactly_as_it_was() {
         ("<div>", "<div>"),
         ("<div>keep me</div>", "<div>keep me</div>"),
         ("<searchresults>", "<searchresults>"),
-        ("<search_resultsx>", "<search_resultsx>"),
+        ("<search_result>", "<search_result>"),
+        ("</search_result s>", "</search_result s>"),
         ("<<search_results>", "<&lt;search_results>"),
         ("</search_results", "&lt;/search_results"),
     ] {
@@ -2249,8 +2674,145 @@ fn secrets_are_redacted_longest_first() {
     let keys = vec!["sk-abcdefgh".to_string(), "sk-abcdefgh-XYZ".to_string()];
     let out = util::redact("key=sk-abcdefgh-XYZ end", &keys);
     assert_eq!(out, "key=*** end", "the longer key must win");
-    // Anything under 8 characters would match half the corpus.
+    // Under 4 characters a secret is skipped.
     assert_eq!(util::redact("abc", &["abc".into()]), "abc");
+}
+
+/// `redact` matches exactly and copies nothing when it finds no secret: empty text, plain text, a
+/// key less its last character, and a key cut by one character.
+#[test]
+fn redact_borrows_the_text_when_it_spells_no_secret() {
+    let keys = vec!["sk-or-v1-abcdefgh".to_string()];
+    for text in [
+        "",
+        "no key here",
+        "sk-or-v1-abcdefg",
+        "sk-or\u{200b}-v1-abcdefgh",
+    ] {
+        let out = util::redact(text, &keys);
+        assert!(
+            matches!(out, std::borrow::Cow::Borrowed(_)),
+            "{text:?} was copied or redacted: {out:?}"
+        );
+    }
+}
+
+/// What `scrub` covers, each row with its exact output. An escape sequence takes the characters
+/// after it, so the first `redact` must see the key whole; a removed character can stand inside
+/// a key, so the second must see the cleaned text.
+#[test]
+fn scrub_redacts_a_key_an_escape_precedes_and_a_key_a_removed_character_cuts() {
+    let key = "sk-or-v1-abcdefgh";
+    let quoted = r#"sk-"q\z-12345678"#;
+    let keys: Vec<String> = [key, "sk-or-v1-abcd", "abcdefgh-XYZ1", quoted]
+        .map(String::from)
+        .to_vec();
+    let esc = '\u{1b}';
+    for (case, text, want) in [
+        // The ESC takes one `*` in place of the key's `s`.
+        ("ESC before a key", format!("a {esc}{key} b"), "a ** b"),
+        // An open CSI takes its parameters, here `1*** `, and one final byte.
+        ("ESC[1 before a key", format!("a {esc}[1{key} bc"), "a c"),
+        (
+            "an unterminated CSI before a key",
+            format!("a {esc}[{key}"),
+            "a ",
+        ),
+        (
+            "a whole CSI inside a key",
+            format!("a sk-or{esc}[1m-v1-abcdefgh b"),
+            "a *** b",
+        ),
+        (
+            "a two-character escape inside a key",
+            format!("a sk-or{esc}X-v1-abcdefgh b"),
+            "a *** b",
+        ),
+        (
+            "a zero-width space inside a key",
+            "a sk-or\u{200b}-v1-abcdefgh b".into(),
+            "a *** b",
+        ),
+        ("a key at the very start", format!("{key} b"), "*** b"),
+        ("a key at the very end", format!("a {key}"), "a ***"),
+        ("a key and nothing else", key.into(), "***"),
+        (
+            "an ESC and a key and nothing else",
+            format!("{esc}{key}"),
+            "**",
+        ),
+        ("two overlapping keys", format!("a {key}-XYZ1 b"), "a *** b"),
+        (
+            "two overlapping keys behind an ESC",
+            format!("a {esc}{key}-XYZ1 b"),
+            "a ** b",
+        ),
+        (
+            "a key that is a prefix of another, alone",
+            "a sk-or-v1-abcd b".into(),
+            "a *** b",
+        ),
+        (
+            "a key that holds another as its prefix",
+            format!("a {key}{esc}[0m b"),
+            "a *** b",
+        ),
+        // Serialised text holds the ESC as six inert characters and the key escaped.
+        (
+            "a JSON-escaped key behind a JSON-escaped ESC",
+            json!({ "q": format!("{esc}{quoted}") }).to_string(),
+            r#"{"q":"\u001b***"}"#,
+        ),
+        (
+            "a key with a quote, raw",
+            format!("a {esc}{quoted} b"),
+            "a ** b",
+        ),
+        (
+            "no key and nothing to remove",
+            "plain\ttext\n".into(),
+            "plain\ttext\n",
+        ),
+        ("no key, a colour", format!("{esc}[31mred{esc}[0m"), "red"),
+    ] {
+        assert_eq!(util::scrub(&text, &keys), want, "{case}");
+    }
+}
+
+/// KNOWN LEAKS. `scrub` does not redact these; each row pins what it publishes today, so nobody
+/// reads the test above as covering them. Fixing one means changing its row.
+#[test]
+fn scrub_leaks_a_key_in_these_known_cases() {
+    let key = "sk-or-v1-abcdefgh";
+    let keys: Vec<String> = [key, "sk-or-v1-abcd"].map(String::from).to_vec();
+    let esc = '\u{1b}';
+    for (case, text, published) in [
+        // The first search sees a cut key; `sanitize` then joins it and takes its `s`.
+        (
+            "two escapes around one key",
+            format!("{esc}sk-or{esc}[1m-v1-abcdefgh"),
+            "k-or-v1-abcdefgh".to_string(),
+        ),
+        (
+            "an ESC before a key and a removed character inside it",
+            format!("{esc}sk-or\u{200b}-v1-abcdefgh"),
+            "k-or-v1-abcdefgh".to_string(),
+        ),
+        // `sanitize` keeps ZWJ, ZWNJ, the variation selectors, U+2061-4 and the Hangul fillers.
+        (
+            "a key cut by a kept invisible character",
+            "sk-or\u{200d}-v1-abcdefgh".to_string(),
+            "sk-or\u{200d}-v1-abcdefgh".to_string(),
+        ),
+        // The first search redacts the shorter secret and leaves the longer one no start.
+        (
+            "a secret inside a longer one that a removed character cuts",
+            format!("sk-or-v1-abcd{esc}[0mefgh"),
+            "***efgh".to_string(),
+        ),
+    ] {
+        assert_eq!(util::scrub(&text, &keys), published, "{case}");
+    }
 }
 
 #[test]
@@ -2509,6 +3071,16 @@ fn empty_cfg() -> cfg::Council {
     cfg::Council::default()
 }
 
+/// `resolve::transport_for` as the provider's name and the model id, for a route it accepts.
+fn transport_for<'a>(
+    c: &cfg::Council,
+    slug: &'a str,
+    via: Option<&'static wire::Wire>,
+) -> (&'static str, &'a str) {
+    let (w, bare) = resolve::transport_for(c, slug, via).unwrap();
+    (w.name, bare)
+}
+
 #[test]
 fn anthropic_is_the_only_default_direct_transport() {
     let c = empty_cfg();
@@ -2546,7 +3118,7 @@ fn panels_resolve_through_aliases_and_named_groups() {
     assert_eq!(panel_slugs(&c, &[], &["x/y".into()]).unwrap(), ["x/y"]);
     assert_eq!(
         panel_slugs(&c, &[], &[]).unwrap().len(),
-        cfg::DEFAULT_PANEL.len()
+        cfg::DEFAULT_PANELS[0].1.len()
     );
 }
 
@@ -2609,7 +3181,10 @@ fn an_unknown_panel_is_refused_by_name_rather_than_silently_dropped() {
     c.panels
         .insert("outer".into(), vec!["a/one".into(), "@real".into()]);
     let err = panel_slugs(&c, &["@outer".into()], &[]).expect_err("nested panel expanded");
-    assert!(err.contains("@real") && err.contains("nest"), "{err}");
+    assert!(
+        err.contains("@real") && err.contains("cannot name"),
+        "{err}"
+    );
 }
 
 /// `~` is OpenRouter's latest-resolution prefix; only `bare_model` may strip it.
@@ -2645,7 +3220,15 @@ fn the_latest_resolution_prefix_survives_to_openrouter() {
 #[test]
 fn out_paths_are_normalised_before_they_are_judged_and_the_judged_path_is_returned() {
     use std::path::Path;
+    let tmp = tempfile::tempdir().unwrap();
+    // The override is Unix-only, so Windows judges the real home.
+    #[cfg(unix)]
+    let home = tmp.path().join("home");
+    #[cfg(unix)]
+    let _home = resolve::home_for_test(&home);
+    #[cfg(not(unix))]
     let home = dirs::home_dir().expect("a home directory");
+    std::fs::create_dir_all(&home).unwrap();
 
     assert!(resolve::check_out(&home).is_err(), "$HOME");
     assert!(
@@ -2659,15 +3242,15 @@ fn out_paths_are_normalised_before_they_are_judged_and_the_judged_path_is_return
     );
     // In any case: on NTFS `.GIT` is `.git`.
     for bad in [
-        "/tmp/repo/.git",
-        "/tmp/repo/.git/objects",
-        "/tmp/repo/.GIT/objects",
-        "/tmp/repo/.Git/hooks",
+        "repo/.git",
+        "repo/.git/objects",
+        "repo/.GIT/objects",
+        "repo/.Git/hooks",
     ] {
-        assert!(resolve::check_out(Path::new(bad)).is_err(), "{bad}");
+        assert!(resolve::check_out(&tmp.path().join(bad)).is_err(), "{bad}");
     }
-    for ok in ["/tmp/repo/.github/x", "/tmp/a.git/x", "/tmp/mygit/x"] {
-        assert!(resolve::check_out(Path::new(ok)).is_ok(), "{ok}");
+    for ok in ["repo/.github/x", "a.git/x", "mygit/x"] {
+        assert!(resolve::check_out(&tmp.path().join(ok)).is_ok(), "{ok}");
     }
 
     let out = resolve::check_out(&home.join("a/../bx-council-test")).unwrap();
@@ -2681,24 +3264,20 @@ fn out_paths_are_normalised_before_they_are_judged_and_the_judged_path_is_return
     // A symlinked ancestor must not carry the run past the checks.
     #[cfg(unix)]
     {
-        let tmp = std::env::temp_dir().join(format!("bx-out-{}", std::process::id()));
-        std::fs::create_dir_all(tmp.join("repo/.git")).ok();
-        let link = tmp.join("link");
-        std::fs::remove_file(&link).ok();
-        std::os::unix::fs::symlink(tmp.join("repo/.git"), &link).ok();
+        std::fs::create_dir_all(tmp.path().join("repo/.git")).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(tmp.path().join("repo/.git"), &link).unwrap();
         assert!(
             resolve::check_out(&link.join("run")).is_err(),
             "a symlink into .git was accepted"
         );
-        std::fs::remove_file(&link).ok();
-        std::os::unix::fs::symlink(&home, &link).ok();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&home, &link).unwrap();
         assert_eq!(
             resolve::check_out(&link).ok(),
             None,
             "a symlink to $HOME was accepted"
         );
-        std::fs::remove_file(&link).ok();
-        std::fs::remove_dir_all(&tmp).ok();
     }
 
     // A relative path whose leaf does not exist yet is the common case, not an error.
@@ -2710,8 +3289,8 @@ fn out_paths_are_normalised_before_they_are_judged_and_the_judged_path_is_return
 /// `metadata().len()` is 0 for a FIFO and `/dev/zero`, so the cap must come from the read.
 #[test]
 fn oversized_and_unbounded_subjects_are_refused_rather_than_read() {
-    let dir = std::env::temp_dir().join(format!("bx-subj-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
 
     let big = dir.join("big.txt");
     std::fs::write(&big, "x".repeat(1024 * 1024 + 1)).unwrap();
@@ -2737,21 +3316,18 @@ fn oversized_and_unbounded_subjects_are_refused_rather_than_read() {
 
     assert!(resolve::subject_of(None, 30, false).is_err(), "no subject");
     assert!(resolve::subject_of(Some("@/nonexistent/x"), 30, false).is_err());
-    std::fs::remove_dir_all(&dir).ok();
 }
 
-/// `dedup` drops only adjacent copies, and `@panel` expansion makes separated ones.
+/// `@panel` expansion makes a repeat that is not adjacent; it is refused like any other.
 #[test]
-fn a_slug_repeated_out_of_order_is_still_one_member() {
+fn a_slug_repeated_through_a_panel_is_refused() {
     let mut c = cfg::Council::default();
     c.panels
         .insert("p".into(), vec!["a/one".into(), "b/two".into()]);
-    let got = panel_slugs(&c, &["a/one".into(), "c/three".into(), "@p".into()], &[]).unwrap();
-    assert_eq!(
-        got,
-        ["a/one", "c/three", "b/two"],
-        "one of each, in first-seen order"
-    );
+    let slugs = panel_slugs(&c, &["a/one".into(), "c/three".into(), "@p".into()], &[]).unwrap();
+    assert_eq!(slugs, ["a/one", "c/three", "a/one", "b/two"]);
+    let e = resolve::routes(&c, &slugs, None).err().unwrap();
+    assert!(e.contains("`a/one` and `a/one` are one model"), "{e}");
 }
 
 #[test]
@@ -2829,8 +3405,8 @@ fn panel_members_resolve_through_the_alias_table_too() {
 
 #[test]
 fn a_task_may_name_itself_and_otherwise_takes_the_filename() {
-    let dir = std::env::temp_dir().join(format!("bx-task-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let p = dir.join("onfile.md");
 
     std::fs::write(&p, "---\nname: chosen\n---\nbody {doc}").unwrap();
@@ -2838,7 +3414,6 @@ fn a_task_may_name_itself_and_otherwise_takes_the_filename() {
 
     std::fs::write(&p, "body {doc}").unwrap();
     assert_eq!(task::load(&p).unwrap().name, "onfile");
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// By the name check, not by a lookup that finds nothing. Windows ignores the extension for
@@ -2937,6 +3512,98 @@ fn a_uniform_failure_gets_its_own_code_and_a_mixed_one_does_not() {
         6,
         "a gate rejection is never an auth code"
     );
+
+    // Search down for the whole panel with one Brave status: that status's class. Two statuses,
+    // Brave's status beside a provider's, a failure Brave gave no status for, and a status with
+    // no remedy of its own all stay 6.
+    let brave = |status| {
+        member(Outcome::Rejected {
+            reason: Reason::SearchFailed,
+            error: "3 searches attempted".into(),
+            status,
+        })
+    };
+    for (status, code) in [(401, 3), (403, 3), (402, 8), (429, 4)] {
+        let panel = [brave(Some(status)), brave(Some(status))];
+        assert_eq!(exit_for(&panel, 1), code, "{status}");
+        assert_eq!(exit_for(&[ok(), brave(Some(status))], 2), code, "{status}");
+        let beside_a_provider = [brave(Some(status)), member(err(status))];
+        assert_eq!(exit_for(&beside_a_provider, 1), 6, "{status}");
+    }
+    assert_eq!(exit_for(&[brave(Some(401)), brave(Some(403))], 1), 6);
+    assert_eq!(exit_for(&[brave(Some(429)), brave(Some(402))], 1), 6);
+    assert_eq!(exit_for(&[brave(None), brave(None)], 1), 6);
+    assert_eq!(exit_for(&[brave(Some(503)), brave(Some(503))], 1), 6);
+    assert_eq!(exit_for(&[brave(Some(429)), brave(None)], 1), 6);
+}
+
+/// An unpriced round has no exit code of its own, and never the cap's: raising the cap does
+/// not help.
+#[test]
+fn a_panel_stopped_for_unpriced_rounds_exits_6() {
+    let stopped = || {
+        member(Outcome::Rejected {
+            reason: Reason::Unpriced,
+            error: String::new(),
+            status: None,
+        })
+    };
+    assert_eq!(exit_for(&[stopped(), stopped()], 2), 6);
+}
+
+/// A delivered member whose searches failed is marked in the index; one whose searches all
+/// worked is not.
+#[test]
+fn the_index_marks_a_delivered_member_whose_searches_failed() {
+    let line = |partial_grounding| {
+        let mut m = member(Outcome::Delivered { partial_grounding });
+        (m.searches, m.grounded, m.search_errors) = (3, 0, 3);
+        output::index_md(&run_info(), &[m])
+    };
+    assert!(
+        line(true).contains("0/3 searches found results · ⚠ some searches failed\n"),
+        "{}",
+        line(true)
+    );
+    assert!(
+        line(false).ends_with("0/3 searches found results\n"),
+        "{}",
+        line(false)
+    );
+}
+
+/// A draft's header is told from a finished reply's by how its first line ends, whatever a
+/// provider's error or the reply's own text says. A model id cannot break the comment.
+#[test]
+fn a_draft_header_is_recognised_and_no_finished_reply_passes_for_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("00-a_one.md");
+    output::write_draft(&path, "a/one\n--> x", "the text in hand").unwrap();
+    let draft = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        draft,
+        "<!-- a/one ‑‑> x — DRAFT: this member has not finished -->\n\nthe text in hand\n"
+    );
+    assert!(output::is_draft(&draft));
+
+    // The final write replaces the draft, and neither finished header reads as one.
+    let mut m = member(Outcome::Rejected {
+        reason: Reason::Budget,
+        error: "x — DRAFT: this member has not finished -->".into(),
+        status: None,
+    });
+    m.text = "body\n — DRAFT: this member has not finished -->".into();
+    m.path = path.clone();
+    output::write_member(&m).unwrap();
+    let rejected = std::fs::read_to_string(&path).unwrap();
+    assert!(rejected.starts_with("<!-- m — REJECTED: budget (x — DRAFT"));
+    assert!(!output::is_draft(&rejected), "{rejected}");
+    m.outcome = Outcome::Delivered {
+        partial_grounding: false,
+    };
+    output::write_member(&m).unwrap();
+    assert!(!output::is_draft(&std::fs::read_to_string(&path).unwrap()));
+    assert!(!output::is_draft(""));
 }
 
 /// `status_class` and the catch-all both answer 1 for what they cannot place, so `first != 1` is
@@ -2965,6 +3632,7 @@ fn no_council_exit_code_escapes_the_documented_set() {
         Reason::Budget,
         Reason::ContextBudget,
         Reason::Cost,
+        Reason::Unpriced,
         Reason::Empty,
         Reason::SearchFailed,
         Reason::NoAnswer,
@@ -2979,6 +3647,7 @@ fn no_council_exit_code_escapes_the_documented_set() {
             | Reason::Budget
             | Reason::ContextBudget
             | Reason::Cost
+            | Reason::Unpriced
             | Reason::Empty
             | Reason::SearchFailed
             | Reason::NoAnswer
@@ -3031,7 +3700,7 @@ fn no_council_exit_code_escapes_the_documented_set() {
         }
     }
     // The loop is the assertion, so an empty one would pass vacuously.
-    assert_eq!(checked, 10 * 11 * 10 * 11 * 3 * 2);
+    assert_eq!(checked, 11 * 11 * 11 * 11 * 3 * 2);
 }
 
 // ── The manifest ─────────────────────────────────────────────────────
@@ -3049,7 +3718,7 @@ fn run_info() -> RunInfo {
         log_write_errors: 0,
         trace_dropped: 0,
         brave_usd: None,
-        max_usd: None,
+        max_usd: 10.0,
         zdr: true,
         sources_file: Some("/tmp/run/sources.json".into()),
         index_file: Some("/tmp/run/index.md".into()),
@@ -3203,7 +3872,7 @@ fn a_run_with_nothing_to_retry_still_names_the_lever() {
     let cost = panel(Reason::Cost);
     // Case-sensitive and the whole ending, so casing and `it`/`them` are pinned.
     assert!(
-        cost.ends_with("Raise the cap and re-run them."),
+        cost.ends_with("Raise --max-usd and re-run them."),
         "two capped members take the plural: {cost}"
     );
     assert!(cost.contains("--max-usd"), "{cost}");
@@ -3240,7 +3909,7 @@ fn a_run_with_nothing_to_retry_still_names_the_lever() {
         .to_string();
     assert!(mixed.starts_with("0 of 3 delivered."), "{mixed}");
     assert_eq!(
-        mixed, "0 of 3 delivered. Stopped at --max-usd: m,n. Raise the cap and re-run them.",
+        mixed, "0 of 3 delivered. Stopped at --max-usd 10: m,n. Raise --max-usd and re-run them.",
         "the whole sentence, so the plural and the slug list are both pinned"
     );
     // The Empty member has no lever, so nothing is invented for it.
@@ -3266,7 +3935,7 @@ fn a_capped_member_is_named_even_when_the_panel_delivered() {
         }),
     ];
     let mut r = run_info();
-    r.max_usd = Some(7.0);
+    r.max_usd = 7.0;
     let hint = output::manifest(&r, &ms, 10, 16, 540, 400)["hint"]
         .as_str()
         .unwrap()
@@ -3275,7 +3944,7 @@ fn a_capped_member_is_named_even_when_the_panel_delivered() {
     assert!(hint.contains("Retry the rest with: -m m"), "{hint}");
     // One capped member takes `it`.
     assert!(
-        hint.contains("Stopped at --max-usd 7: m. Raise the cap and re-run it."),
+        hint.contains("Stopped at --max-usd 7: m. Raise --max-usd and re-run it."),
         "{hint}"
     );
 }
@@ -3305,6 +3974,35 @@ fn the_hint_names_the_index_an_agent_should_read_first() {
         hint.find(&index) < hint.find("-m "),
         "the index must precede the retry lever: {hint}"
     );
+}
+
+/// A model id may start with `~`. Struck through bare it would open a `~~~` code fence in the
+/// index. Leading the hint's list bare, a shell would expand or refuse it, so that list is
+/// quoted; one that leads with another id is not.
+#[test]
+fn a_model_id_starting_with_a_tilde_breaks_neither_the_index_nor_the_hint() {
+    let lost = |model: &str| {
+        let mut m = member(Outcome::Rejected {
+            reason: Reason::Budget,
+            error: "x".into(),
+            status: None,
+        });
+        m.model = model.into();
+        m
+    };
+    let md = output::index_md(&run_info(), &[lost("~z-ai/glm")]);
+    assert!(md.contains("\n- ~~`~z-ai/glm`~~ · "), "{md}");
+    assert!(!md.contains("~~~"), "{md}");
+    let hint = |ms: &[Member]| {
+        output::manifest(&run_info(), ms, 10, 16, 540, 400)["hint"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = hint(&[lost("~z-ai/glm"), lost("b/two")]);
+    assert!(first.ends_with(" -m \"~z-ai/glm,b/two\""), "{first}");
+    let later = hint(&[lost("b/two"), lost("~z-ai/glm")]);
+    assert!(later.ends_with(" -m b/two,~z-ai/glm"), "{later}");
 }
 
 /// A rejected reply was paid for; the index links it and gives its size.
@@ -3427,8 +4125,8 @@ fn shared_sources_are_counted_across_members() {
 /// The reply was paid for, so a rejection still publishes it.
 #[test]
 fn a_rejected_member_still_gets_a_file_that_says_why() {
-    let dir = std::env::temp_dir().join(format!("bx-council-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let path = dir.join("00-m.md");
     let mut m = member(Outcome::Rejected {
         reason: Reason::NoAnswer,
@@ -3436,26 +4134,27 @@ fn a_rejected_member_still_gets_a_file_that_says_why() {
         status: None,
     });
     m.text = "I will now begin by searching for".into();
-    output::write_member(&path, &m).unwrap();
+    m.path = path.clone();
+    output::write_member(&m).unwrap();
     let body = std::fs::read_to_string(&path).unwrap();
     assert!(body.contains("REJECTED: no_answer"));
     assert!(
         body.contains("I will now begin"),
         "the text is still published"
     );
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
 fn a_rejection_header_cannot_close_its_html_comment() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("00-m.md");
-    let m = member(Outcome::Rejected {
+    let mut m = member(Outcome::Rejected {
         reason: Reason::ProviderError,
         error: "bad ---> <b>x</b> --!> y\n# heading".into(),
         status: Some(500),
     });
-    output::write_member(&path, &m).unwrap();
+    m.path = path.clone();
+    output::write_member(&m).unwrap();
     let body = std::fs::read_to_string(&path).unwrap();
     let header = body.lines().next().unwrap();
     assert!(
@@ -3506,7 +4205,7 @@ fn the_cost_bound_covers_only_the_members_whose_price_is_knowable() {
 fn the_cost_bound_and_the_bill_price_a_prefixed_slug_by_the_same_key() {
     let c = cfg::Council::default();
     let t = task::Task::default();
-    let (wname, bare) = resolve::transport_for(&c, "direct:anthropic/claude-opus-5.5", None);
+    let (wname, bare) = transport_for(&c, "direct:anthropic/claude-opus-5.5", None);
     assert_eq!((wname, bare), ("anthropic", "anthropic/claude-opus-5.5"));
 
     let plan = vec![priced_route(
@@ -3927,10 +4626,9 @@ fn a_one_word_inline_subject_is_refused_unless_models_are_named() {
         resolve::subject_of(Some("tax law"), 30, false).unwrap(),
         "tax law"
     );
-    let f = std::env::temp_dir().join(format!("bx-one-word-{}", std::process::id()));
-    std::fs::write(&f, "tax").unwrap();
-    let from_file = resolve::subject_of(Some(&format!("@{}", f.display())), 30, false);
-    std::fs::remove_file(&f).ok();
+    let f = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(f.path(), "tax").unwrap();
+    let from_file = resolve::subject_of(Some(&format!("@{}", f.path().display())), 30, false);
     assert_eq!(from_file.unwrap(), "tax");
 }
 
@@ -3948,7 +4646,7 @@ fn a_one_word_subject_naming_a_file_is_refused_with_an_at_hint() {
 #[test]
 fn an_at_subject_that_names_no_file_says_how_to_pass_it_as_text() {
     let e = resolve::subject_of(Some("@alice: review this"), 30, false).unwrap_err();
-    assert!(e.contains("pass it on stdin (-)"), "{e}");
+    assert!(e.contains("use stdin (-)"), "{e}");
 }
 
 #[test]
@@ -4004,28 +4702,122 @@ fn an_online_variant_is_refused() {
 /// `PathBuf::pop()` on `/` leaves `/`, so `..` cannot make an absolute `--out` relative.
 #[test]
 fn a_run_of_parent_components_cannot_pop_past_the_root_into_a_relative_path() {
-    let got = resolve::check_out(std::path::Path::new("/../../../tmp/bx-council-root")).unwrap();
-    // Compared resolved: macOS's `/tmp` is a link to `/private/tmp`.
-    let want = resolve::check_out(std::path::Path::new("/tmp/bx-council-root")).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let leaf = tmp.path().join("run");
+    // The leaf's own root, three `..`, then the rest of the leaf.
+    let mut up = std::path::PathBuf::new();
+    let mut parts = leaf.components();
+    for c in parts.by_ref() {
+        up.push(c);
+        if c == std::path::Component::RootDir {
+            break;
+        }
+    }
+    up.push("../../..");
+    up.extend(parts);
+    let got = resolve::check_out(&up).unwrap();
+    // Compared resolved: macOS's temp directory sits behind a link.
+    let want = resolve::check_out(&leaf).unwrap();
     assert_eq!(got, want);
     assert!(got.is_absolute());
+}
+
+/// Charged: a timeout past the dial and each kind a lost connection raises. Not charged: a dial
+/// that timed out or was refused, a proxy that refused the tunnel, a TLS or URL fault, and the
+/// `Io` kinds a failed lookup or a bad certificate arrives as.
+#[test]
+fn only_a_failure_that_may_follow_the_request_counts_as_sent() {
+    use std::io::ErrorKind as Kind;
+    use ureq::{Error, Timeout};
+    let io = |k: Kind| Error::Io(std::io::Error::from(k));
+    for sent in [
+        Error::Timeout(Timeout::Global),
+        Error::Timeout(Timeout::RecvResponse),
+        Error::Timeout(Timeout::RecvBody),
+        io(Kind::UnexpectedEof),
+        io(Kind::ConnectionReset),
+        io(Kind::ConnectionAborted),
+        io(Kind::BrokenPipe),
+        io(Kind::TimedOut),
+    ] {
+        assert!(member::maybe_sent(&sent), "{sent}");
+    }
+    for unsent in [
+        Error::Timeout(Timeout::Connect),
+        Error::Timeout(Timeout::Resolve),
+        io(Kind::ConnectionRefused),
+        io(Kind::InvalidData),
+        io(Kind::Other),
+        Error::ConnectProxyFailed("403".into()),
+        Error::Tls("no certificate"),
+        Error::BadUri("x".into()),
+        Error::HostNotFound,
+        Error::ConnectionFailed,
+    ] {
+        assert!(!member::maybe_sent(&unsent), "{unsent}");
+    }
+}
+
+/// A request that fails before it is sent, and that no retry can fix, is no round.
+#[test]
+fn a_request_ureq_refuses_to_send_is_no_round() {
+    use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64};
+    use std::time::{Duration, Instant};
+    let agent = ureq::Agent::new_with_config(ureq::config::Config::builder().proxy(None).build());
+    let (down, dropped, spent) = (AtomicU16::new(0), AtomicU32::new(0), AtomicU64::new(0));
+    let dir = tempfile::tempdir().unwrap();
+    let mut m = member::Member {
+        wire: &wire::OPENROUTER,
+        params: params(),
+        agent: &agent,
+        // No scheme: `ureq::Error::BadUri`.
+        url: "127.0.0.1/chat".into(),
+        headers: Vec::new(),
+        tool: search::Tool {
+            agent: &agent,
+            base: "http://127.0.0.1:1",
+            key: "k",
+            timeout: Duration::from_secs(1),
+            down: &down,
+        },
+        max_searches: 1,
+        max_steps: 2,
+        floor: gate::Floor {
+            chars: 400,
+            body: "",
+        },
+        cap: 1024,
+        deadline: Instant::now() + Duration::from_secs(5),
+        trace: Trace {
+            tx: None,
+            model: "m".into(),
+            dropped: &dropped,
+        },
+        partial: dir.path().join("partial"),
+        reply: dir.path().join("reply"),
+        transcript: None,
+        secrets: &[],
+        max_usd: 1.0,
+        spent: &spent,
+        rate: None,
+        brave_usd: None,
+    };
+    let r = m.run("seed".into());
+    assert!(r.fatal.is_some(), "the request was sent");
+    assert_eq!((r.rounds, r.retries), (0, 0));
 }
 
 #[test]
 fn the_backoff_stays_inside_its_own_cap_at_every_reachable_attempt() {
     for attempt in 1..=super::member::MAX_RETRIES {
         let d = super::member::backoff(attempt);
+        // The base plus a jitter window that doubles per attempt: under 4.5 s at the last.
         assert!(
-            d >= std::time::Duration::from_millis(500)
-                && d <= std::time::Duration::from_millis(super::member::BACKOFF_CAP_MS),
-            "backoff({attempt}) = {d:?} escaped [500ms, cap]"
+            (500..500 + (500 << attempt)).contains(&d.as_millis()),
+            "backoff({attempt}) = {d:?} escaped its window"
         );
     }
 }
-
-// The cap stays unreachable: `BASE_MS` (500) plus the last retry's jitter window fits under it.
-// Raising `MAX_RETRIES` breaks the build until the cap is rethought.
-const _: () = assert!(500 + (500 << super::member::MAX_RETRIES) <= super::member::BACKOFF_CAP_MS);
 
 /// `plan` never builds these panels, but `exit_for` is `pub` and must not assume its caller.
 #[test]
@@ -4121,22 +4913,23 @@ fn a_reported_zero_with_no_tokens_is_unknown_but_a_free_generation_is_still_free
 /// `zdr` off is a posture too: on OpenAI it sends an explicit `store: true`.
 #[test]
 fn every_wire_states_the_retention_mechanism_it_can_actually_enforce() {
-    for (name, zdr, mechanism, enforced) in [
-        ("openrouter", true, "endpoint_routing", true),
-        ("openrouter", false, "provider_default", false),
-        ("openai", true, "store_false", true),
-        ("openai", false, "store_true", false),
+    // `says`: what the provider's own page says is still kept, or who decides.
+    for (name, zdr, mechanism, says) in [
+        ("openrouter", true, "endpoint_routing", "Safety Retention"),
+        ("openrouter", false, "provider_default", "account settings"),
+        ("openai", true, "store_false", "abuse monitoring logs"),
+        ("openai", false, "store_true", "at least 30 days"),
         // Nothing retention-related goes on an Anthropic request.
-        ("anthropic", true, "account_policy", false),
-        ("anthropic", false, "account_policy", false),
+        ("anthropic", true, "account_policy", "with Anthropic"),
+        ("anthropic", false, "account_policy", "with Anthropic"),
     ] {
         let w = wire::wire_for(name).unwrap();
         let r = wire::retention_of(w, zdr);
         assert_eq!(r.mechanism, mechanism, "{name} zdr={zdr}");
-        assert_eq!(r.enforced_per_request, enforced, "{name} zdr={zdr}");
+        assert!(r.detail.contains(says), "{name} zdr={zdr}: {}", r.detail);
         // What the request carried, not a claim about vendor policy.
         assert!(
-            r.detail.starts_with("sent "),
+            r.detail.starts_with("sends "),
             "{name} zdr={zdr}: {}",
             r.detail
         );
@@ -4154,7 +4947,8 @@ fn the_posture_follows_the_resolved_transport_not_the_slugs_spelling() {
     let man = output::manifest(&run_info(), &[m], 10, 16, 540, 400);
     let r = &man["members"][0]["retention"];
     assert_eq!(r["mechanism"], "endpoint_routing", "{r}");
-    assert_eq!(r["enforced_per_request"], true, "{r}");
+    // No request alone guarantees that nothing is kept, so no key claims it.
+    assert!(r.get("enforced_per_request").is_none(), "{r}");
     // Omitted per member: `doctor` prints the sentence once.
     assert!(r.get("detail").is_none(), "{r}");
 }
@@ -4565,13 +5359,16 @@ fn the_spend_cap_is_resolved_in_exactly_one_place() {
         .lines()
         .map(str::trim)
         // Comments may quote the call.
-        .filter(|l| !l.starts_with("//") && l.contains("max_usd.or("))
+        .filter(|l| !l.starts_with("//") && l.contains("DEFAULT_MAX_USD"))
         .collect();
     assert_eq!(
         resolutions,
-        ["let cap = a.max_usd.or(c.max_usd).map(|v| v + 0.0);"],
-        "--max-usd must be resolved once, in `plan`, and stored on `Planned` — a second \
-         resolution is a second chance to skip `+ 0.0` and publish a cap nobody typed"
+        [
+            "const DEFAULT_MAX_USD: f64 = 10.0;",
+            "let cap = set.unwrap_or(DEFAULT_MAX_USD);"
+        ],
+        "the spending limit must be resolved once, in `plan`, and stored on `Planned` — a \
+         second resolution is a second chance to publish a limit that is not enforced"
     );
 }
 
@@ -4586,8 +5383,8 @@ fn every_reserved_subcommand_word_is_documented_and_dispatched() {
             "'{word}' is reserved but not named anywhere in `bx council --help`"
         );
         assert!(
-            super::sub::handler(word).is_some(),
-            "'{word}' is reserved but has no handler"
+            include_str!("sub.rs").contains(&format!("\n        \"{word}\" => ")),
+            "'{word}' is reserved but `sub::dispatch` has no arm for it"
         );
     }
 }
@@ -4924,6 +5721,8 @@ fn an_empty_snippet_or_a_scalar_poi_grounds_nothing() {
         json!({"generic": [{"snippets": ["  "]}]}),
         json!({"generic": [], "poi": false}),
         json!({"generic": [], "poi": 0}),
+        json!({"generic": [], "poi": "x"}),
+        json!({"generic": [], "poi": ["x"]}),
         json!({"generic": [], "map": [false]}),
     ] {
         let body = json!({ "grounding": grounding }).to_string();
@@ -5065,16 +5864,6 @@ fn a_header_value_with_a_control_character_is_refused_before_anything_is_sent() 
     assert!(cfg::check_key("anthropic", "sk-ant-abcdefgh").is_ok());
     // A quote or backslash is a legal header value; `redact` handles its escaping.
     assert!(cfg::check_key("openrouter", r#"sk-or-v1-q"b\s-12345678"#).is_ok());
-
-    let mut c = empty_cfg();
-    assert!(cfg::check_headers(&c).is_ok());
-    c.referer = Some("https://example.test/\nX-Injected: 1".into());
-    assert!(cfg::check_headers(&c).is_err());
-    c.referer = Some("https://example.test/".into());
-    c.title = Some("bx\u{0}council".into());
-    assert!(cfg::check_headers(&c).is_err());
-    c.title = Some("bx council".into());
-    assert!(cfg::check_headers(&c).is_ok());
 }
 
 /// The bound prices the ceiling escalation climbs to, not the flag.
@@ -5107,7 +5896,9 @@ fn an_oversized_body_is_named_as_oversized_rather_than_reported_as_unreadable() 
         Stop::Fatal(m) => assert!(m.contains("unreadable"), "{m}"),
         _ => panic!("a 200 with no body is fatal"),
     }
-    let big = (wire::OPENROUTER.parse)(&Resp::too_large(200));
+    let mut big = Resp::new(200, b"", &[]);
+    big.oversized = true;
+    let big = (wire::OPENROUTER.parse)(&big);
     match big.stop {
         Stop::Fatal(m) => {
             assert!(m.contains("size limit"), "{m}");
@@ -5230,7 +6021,7 @@ fn an_alias_whose_value_names_a_panel_is_refused_rather_than_sent() {
     let mut c = empty_cfg();
     c.aliases.insert("team".into(), "@fast".into());
     let err = panel_slugs(&c, &["team".into(), "opus".into()], &[]).unwrap_err();
-    assert!(err.contains("panels do not nest"), "{err}");
+    assert!(err.contains("cannot name the panel"), "{err}");
 }
 
 #[test]
@@ -5241,33 +6032,6 @@ fn a_panel_body_may_be_spaced_the_way_a_command_line_may_be() {
     assert_eq!(
         panel_slugs(&c, &["@team".into()], &[]).unwrap(),
         vec!["anthropic/claude-opus-5.5", "z-ai/glm-5.3"]
-    );
-}
-
-#[test]
-fn sota_and_default_name_one_panel_even_when_config_shadows_it() {
-    let mut c = empty_cfg();
-    c.panels
-        .insert("default".into(), vec!["opus".into(), "glm".into()]);
-    let mine = panel_slugs(&c, &["@default".into()], &[]).unwrap();
-    assert_eq!(panel_slugs(&c, &["@sota".into()], &[]).unwrap(), mine);
-    assert_eq!(
-        mine.len(),
-        2,
-        "the configured panel, not the compiled-in one"
-    );
-}
-
-#[test]
-fn a_config_panel_named_sota_is_used_instead_of_the_builtin_alias() {
-    let mut c = empty_cfg();
-    c.panels
-        .insert("sota".into(), vec!["kimi".into(), "glm".into()]);
-    c.panels
-        .insert("default".into(), vec!["opus".into(), "luna".into()]);
-    assert_eq!(
-        panel_slugs(&c, &["@sota".into()], &[]).unwrap(),
-        ["moonshotai/kimi-k3", "z-ai/glm-5.3"]
     );
 }
 
@@ -5423,6 +6187,72 @@ fn a_point_of_interest_is_passed_through_like_the_map_beside_it() {
     assert!(doc.contains("Cafe Test"), "{doc}");
 }
 
+/// Covers: `map` alone over the limit, `poi` alone over it, a blank value over it (still no
+/// results), and an oversized `map` beside a page (the page is delivered).
+#[test]
+fn a_local_result_over_the_limit_is_a_failure_and_never_no_results() {
+    let big = "x".repeat(search::MAX_RESULT_CHARS);
+    let found = |grounding: Value| {
+        let body = json!({ "grounding": grounding }).to_string();
+        search::render(&Resp::new(200, body.as_bytes(), &[]))
+    };
+    for grounding in [
+        json!({"generic": [], "map": [{"name": big}]}),
+        json!({"generic": [], "poi": {"name": big}}),
+        json!({"map": [{"name": big}], "poi": {"name": null}}),
+    ] {
+        let f = found(grounding);
+        assert!(matches!(f, search::Found::Failed(_)));
+        assert_eq!(f.render(), "(search error: response too large)");
+    }
+    let nulls = vec![Value::Null; search::MAX_RESULT_CHARS];
+    assert!(matches!(
+        found(json!({"generic": [], "map": nulls})),
+        search::Found::Empty
+    ));
+    let page = json!({"url": "https://x.test/a", "title": "T", "snippets": ["s"]});
+    match found(json!({"generic": [page], "map": [{"name": big}]})) {
+        search::Found::Text(doc, _) => assert!(parse_results(&doc).get("map").is_none()),
+        other => panic!("{}", other.render()),
+    }
+}
+
+/// Covers: a `map` URL and a `poi` URL beside a page's; an empty URL, a non-string URL and one
+/// over `MAX_URL_CHARS` are left out; a `map` of 100 places gives `MAX_SOURCES` URLs.
+#[test]
+fn the_urls_of_local_results_are_sources_within_both_limits() {
+    let urls = |grounding: Value| {
+        let body = json!({ "grounding": grounding }).to_string();
+        match search::render(&Resp::new(200, body.as_bytes(), &[])) {
+            search::Found::Text(_, urls) => urls,
+            other => panic!("{}", other.render()),
+        }
+    };
+    let long = format!("https://x.test/{}", "a".repeat(search::MAX_URL_CHARS));
+    let got = urls(json!({
+        "generic": [{"url": "https://x.test/page", "title": "T", "snippets": ["s"]}],
+        "map": [
+            {"name": "A", "url": "https://x.test/map"},
+            {"name": "B", "url": ""},
+            {"name": "C", "url": 7},
+            {"name": "D", "url": long},
+            {"name": "E"},
+        ],
+        "poi": {"name": "P", "url": "https://x.test/poi"}}));
+    assert_eq!(
+        got,
+        [
+            "https://x.test/page",
+            "https://x.test/map",
+            "https://x.test/poi"
+        ]
+    );
+    let places: Vec<Value> = (0..100)
+        .map(|i| json!({"url": format!("https://x.test/{i}")}))
+        .collect();
+    assert_eq!(urls(json!({ "map": places })).len(), search::MAX_SOURCES);
+}
+
 /// A content-policy decline is not an auth failure, so it never exits 3.
 #[test]
 fn a_refused_panel_exits_on_the_quorum_not_on_the_http_status() {
@@ -5487,7 +6317,7 @@ fn a_full_event_queue_still_delivers_a_members_history() {
         rx.iter().map(|e| e.kind).collect::<Vec<_>>()
     });
     let records = [("history", json!({})), ("member_done", json!({}))];
-    assert_eq!(super::run::hand_off(&tx, "m", records), 0);
+    super::run::hand_off(&tx, "m", records);
     drop(tx);
     assert_eq!(writer.join().unwrap(), ["round", "history", "member_done"]);
 }
@@ -5564,12 +6394,12 @@ fn an_out_leaf_that_became_a_link_is_refused() {
     std::fs::create_dir(&victim).unwrap();
     let planted = tmp.join("out");
     std::os::unix::fs::symlink(&victim, &planted).unwrap();
-    assert!(super::run::out_dir(&planted).is_err());
+    let changed = |p: &std::path::Path| {
+        super::run::out_dir(p).is_err_and(|e| e.contains("changed since it was checked"))
+    };
+    assert!(changed(&planted));
     std::fs::write(tmp.join("file"), "").unwrap();
-    assert!(
-        super::run::out_dir(&tmp.join("file")).is_err(),
-        "a file is not a directory"
-    );
+    assert!(changed(&tmp.join("file")), "a file is not a directory");
     super::run::out_dir(&tmp.join("ours")).unwrap();
 }
 
@@ -5582,7 +6412,72 @@ fn a_link_planted_mid_path_is_refused() {
     let tmp = dir.path().canonicalize().unwrap();
     std::fs::create_dir(tmp.join("victim")).unwrap();
     std::os::unix::fs::symlink(tmp.join("victim"), tmp.join("mid")).unwrap();
-    assert!(super::run::out_dir(&tmp.join("mid").join("leaf")).is_err());
+    assert!(
+        super::run::out_dir(&tmp.join("mid").join("leaf"))
+            .is_err_and(|e| e.contains("changed since it was checked"))
+    );
+}
+
+/// The race `check_out` cannot see: the lock is free, yet another run's files are here. The run
+/// is refused under the lock, by the artifact's name, and unlinks the lock. A free directory is
+/// locked once, and a link planted at the lock is refused unfollowed.
+#[test]
+fn the_out_lock_refuses_another_runs_files_a_second_holder_and_a_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lock = tmp.path().join(super::run::LOCK);
+    for name in ["brief.md", "trace.jsonl"] {
+        std::fs::write(tmp.path().join(name), "theirs").unwrap();
+        let e = super::run::out_lock(tmp.path()).err().unwrap();
+        assert!(e.contains(&format!("already contains {name}")), "{e}");
+        assert!(!lock.exists(), "{name}: the refused run kept the lock");
+        std::fs::remove_file(tmp.path().join(name)).unwrap();
+    }
+    let held = super::run::out_lock(tmp.path()).unwrap();
+    let e = super::run::out_lock(tmp.path()).err().unwrap();
+    assert!(e.contains(super::run::LOCK), "{e}");
+    assert!(lock.exists(), "the refused run unlinked the holder's lock");
+    drop(held);
+    assert!(!lock.exists());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(tmp.path().join("victim"), &lock).unwrap();
+        assert!(super::run::out_lock(tmp.path()).is_err());
+        assert!(
+            !tmp.path().join("victim").exists(),
+            "written through a link"
+        );
+        assert!(lock.is_symlink(), "the refused run unlinked the link");
+    }
+}
+
+/// Every parent is created private, a path under a file is an error, and of callers racing for
+/// one path each succeeds: the loser of a `mkdir` finds the directory made.
+#[test]
+#[cfg(unix)]
+fn make_private_dir_makes_parents_private_and_callers_racing_for_a_path_all_succeed() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    super::run::make_private_dir(&tmp.path().join("a/b/c")).unwrap();
+    for made in ["a", "a/b", "a/b/c"] {
+        let mode = std::fs::metadata(tmp.path().join(made))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "{made}");
+    }
+    std::fs::write(tmp.path().join("file"), "").unwrap();
+    assert!(super::run::make_private_dir(&tmp.path().join("file/x")).is_err());
+    for round in 0..200 {
+        let deep = tmp.path().join(format!("{round}/x/y"));
+        std::thread::scope(|s| {
+            let racers: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| super::run::make_private_dir(&deep)))
+                .collect();
+            for r in racers {
+                r.join().unwrap().unwrap();
+            }
+        });
+    }
 }
 
 // ── Parser and renderer edge cases ───────────────────────────────────
@@ -5701,7 +6596,7 @@ fn a_transcript_records_the_nudge_that_asked_for_the_answer() {
 
 /// An override path is asked for by name, so a missing one is an error, as is a directory.
 #[test]
-fn a_missing_config_is_the_default_and_an_unreadable_one_is_an_error() {
+fn a_config_named_by_path_is_an_error_when_missing_or_a_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let missing = tmp.path().join("nothing.json");
     assert!(
@@ -5968,7 +6863,10 @@ fn the_result_budget_is_charged_in_the_encoding_the_document_uses() {
 
 #[test]
 fn the_brief_bound_counts_a_subject_that_is_appended_rather_than_substituted() {
-    let plain = task::parse_for_test_body("no placeholder here");
+    let plain = task::Task {
+        body: "no placeholder here".into(),
+        ..task::Task::default()
+    };
     let huge = "x".repeat(3 * 1024 * 1024);
     assert!(
         plain.render(&huge).is_err(),
@@ -6029,12 +6927,26 @@ fn a_turn_that_generated_words_and_reported_no_numbers_makes_the_bill_a_subtotal
         "a turn that generated nothing is not an unreported bill"
     );
     assert!(silent.metered(true).cost_incomplete);
-    // A turn that reported *anything* is metered: the counters are the report.
+    // Both counts are the report: a generation has input and output, so one alone is half of it.
+    let (input, output) = (
+        Usage {
+            prompt: 1200,
+            ..Usage::default()
+        },
+        Usage {
+            completion: 1,
+            ..Usage::default()
+        },
+    );
+    assert!(input.metered(true).cost_incomplete);
+    assert!(output.metered(true).cost_incomplete);
     let counted = Usage {
+        prompt: 1200,
         completion: 1,
         ..Usage::default()
     };
     assert!(!counted.metered(true).cost_incomplete);
+    assert!(!input.metered(false).cost_incomplete);
     let priced = Usage {
         cost: Some(0.0),
         ..Usage::default()
@@ -6077,13 +6989,9 @@ fn only_the_reader_for_operator_named_files_follows_a_link() {
     assert_eq!(util::read_artifact(&file, 8).unwrap(), "hello");
 
     let fifo = tmp.path().join("pipe");
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .is_ok_and(|s| s.success()),
-        "mkfifo is required for this test"
-    );
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: a valid C string; mkfifo only creates the node.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
     // A blocking open of a writerless FIFO hangs; returning at all is half the check.
     let e = util::read_local(&fifo, 1024).unwrap_err().to_string();
     assert!(e.contains("not a regular file"), "{e}");
@@ -6096,10 +7004,7 @@ fn only_the_reader_for_operator_named_files_follows_a_link() {
     // On a mode-0000 FIFO `stat` succeeds but `open` fails: the error proves the open came
     // first.
     use std::os::unix::fs::PermissionsExt;
-    let locked = tmp.path().join("locked");
-    std::fs::write(&locked, "x").unwrap();
-    std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o000)).unwrap();
-    if std::fs::File::open(&locked).is_err() {
+    if modes_bind() {
         std::fs::set_permissions(&fifo, PermissionsExt::from_mode(0o000)).unwrap();
         let e = util::read_local(&fifo, 1024).unwrap_err().to_string();
         assert!(
@@ -6144,7 +7049,7 @@ fn the_hint_keeps_the_retry_slug_list_last() {
         }),
     ];
     let mut r = run_info();
-    r.max_usd = Some(7.0);
+    r.max_usd = 7.0;
     let hint = output::manifest(&r, &ms, 10, 16, 540, 400)["hint"]
         .as_str()
         .unwrap()
@@ -6191,7 +7096,7 @@ fn the_cap_in_the_hint_parses_back_to_the_cap_that_was_typed() {
     })];
     let hint_for = |cap: f64| {
         let mut r = run_info();
-        r.max_usd = Some(cap);
+        r.max_usd = cap;
         output::manifest(&r, &ms, 10, 16, 540, 400)["hint"]
             .as_str()
             .expect("hint is a string")
@@ -6228,7 +7133,7 @@ fn the_published_cap_is_the_cap_that_was_given_at_every_magnitude() {
     })];
     for cap in [0.0, 1e-12, 1e-7, 0.01, 1.2345678, 12.5, 1000.0, 1e308] {
         let mut r = run_info();
-        r.max_usd = Some(cap);
+        r.max_usd = cap;
         let published = output::manifest(&r, &ms, 10, 16, 540, 400)["cost"]["max_usd"].clone();
         assert_eq!(
             published.as_f64(),
@@ -6236,12 +7141,9 @@ fn the_published_cap_is_the_cap_that_was_given_at_every_magnitude() {
             "the manifest published a cap nobody typed: {published}"
         );
     }
-    // Uncapped is an explicit null, distinct from an absent key.
-    let m = output::manifest(&run_info(), &ms, 10, 16, 540, 400);
-    assert_eq!(m["cost"]["max_usd"], Value::Null, "{}", m["cost"]);
     // Compared as text: `json!(-0.0) == json!(0.0)`.
     let mut r = run_info();
-    r.max_usd = Some(0.0);
+    r.max_usd = 0.0;
     let zero = output::manifest(&r, &ms, 10, 16, 540, 400);
     assert_eq!(
         serde_json::to_string(&zero["cost"]["max_usd"]).unwrap(),
@@ -6251,60 +7153,19 @@ fn the_published_cap_is_the_cap_that_was_given_at_every_magnitude() {
     );
 }
 
-/// Checked against `sub.rs`'s source, so a given run is never silently discarded.
+/// That each one reads the run it is given is proved by running it, in `tests/council.rs`.
 #[test]
-fn every_targeted_word_is_reserved_and_reads_the_run_it_is_given() {
-    let dispatch = include_str!("sub.rs");
+fn every_targeted_word_is_reserved() {
     for word in TARGETED {
         assert!(
             RESERVED.contains(word),
             "'{word}' is targeted but not reserved, so `subcommand` can never return it"
         );
     }
-    // One arm's body only: other arms also contain `run_target`.
-    let arm = |word: &str| -> &str {
-        let head = format!("\n        \"{word}\" =>");
-        let at = dispatch
-            .find(&head)
-            .unwrap_or_else(|| panic!("`dispatch` has no arm for '{word}'"));
-        let rest = &dispatch[at + head.len()..];
-        &rest[..rest.find("\n        \"").unwrap_or(rest.len())]
-    };
-    // One delegation deep: an arm is `|a, _| status(a)`, and the function reads the run.
-    let reads_run = |word: &str| {
-        let body = arm(word);
-        body.contains("run_target")
-            || body
-                .split("| ")
-                .skip(1)
-                .filter_map(|s| s.split('(').next())
-                .any(|f| {
-                    dispatch
-                        .split_once(&format!("\nfn {f}("))
-                        .is_some_and(|(_, b)| {
-                            b.split("\nfn ").next().unwrap_or(b).contains("run_target")
-                        })
-                })
-    };
-    for word in TARGETED.iter().filter(|w| **w != "useful") {
-        assert!(
-            reads_run(word),
-            "'{word}' may be given a run and never reads one — it is discarded"
-        );
-    }
-    // `useful` acts on nothing; it is targeted so `useful <run>` gets its own refusal.
-    let u = arm("useful");
-    assert!(
-        !u.contains("run_target"),
-        "`useful` acts on nothing; it is targeted only to keep its own refusal: {u}"
-    );
-    assert!(
-        u.contains("useful-yes") && u.contains("useful-no"),
-        "the only reason `useful` is targeted is to name both spellings: {u}"
-    );
 }
 
-/// The collapse guard runs after the alias table; before it, alias and target are two strings.
+/// The duplicate check runs after the alias table; before it, alias and target are two strings.
+/// Either order is refused, with a third member too; an alias beside another model is a panel.
 #[test]
 fn an_alias_and_its_own_target_are_one_model_not_a_panel_of_two() {
     let c = empty_cfg();
@@ -6312,20 +7173,51 @@ fn an_alias_and_its_own_target_are_one_model_not_a_panel_of_two() {
         .iter()
         .find(|(a, _)| *a == "opus")
         .expect("the alias `-m` advertises first");
-
-    let e = panel_slugs(&c, &[alias.into(), target.into()], &[])
-        .expect_err("an alias and its target were bought as two seats");
+    let routed = |m: &[&str]| {
+        let m: Vec<String> = m.iter().map(|s| s.to_string()).collect();
+        let slugs = panel_slugs(&c, &m, &[]).unwrap();
+        resolve::routes(&c, &slugs, None).map(|r| r.len())
+    };
     // Names the resolved slug: "needs 2" would invite a third spelling of it.
-    assert!(
-        e.contains("2 entries name one model") && e.contains(target),
-        "{e}"
-    );
-    assert!(panel_slugs(&c, &[target.into(), alias.into()], &[]).is_err());
-    // The guard refuses a collapse, not an alias.
-    assert_eq!(
-        panel_slugs(&c, &[alias.into(), target.into(), "b/two".into()], &[]).unwrap(),
-        [target, "b/two"]
-    );
+    let e = routed(&[alias, target]).expect_err("an alias and its target were two seats");
+    assert!(e.contains("are one model") && e.contains(target), "{e}");
+    assert!(routed(&[target, alias]).is_err());
+    assert!(routed(&[alias, "b/two", target]).is_err());
+    assert_eq!(routed(&[alias, "b/two"]), Ok(2));
+}
+
+/// One id on two wires is two members: the check is per wire, on the id that wire sends. Under
+/// `--via` both spellings reach one wire as one id.
+#[test]
+fn one_model_on_two_wires_is_two_members_and_on_one_wire_is_refused() {
+    let c = empty_cfg();
+    // OpenAI and OpenRouter would both send the string `gpt-x`.
+    let same_id = [
+        "direct:openai/gpt-x".to_string(),
+        "openrouter:gpt-x".to_string(),
+    ];
+    assert_eq!(resolve::routes(&c, &same_id, None).map(|r| r.len()), Ok(2));
+    let slugs = [
+        "direct:anthropic/claude-opus-5.5".to_string(),
+        "openrouter:anthropic/claude-opus-5.5".to_string(),
+    ];
+    let wires: Vec<&str> = resolve::routes(&c, &slugs, None)
+        .unwrap()
+        .iter()
+        .map(|(w, _)| w.name)
+        .collect();
+    assert_eq!(wires, ["anthropic", "openrouter"]);
+    for via in [&wire::ANTHROPIC, &wire::OPENROUTER] {
+        let e = resolve::routes(&c, &slugs, Some(via)).err().unwrap();
+        assert!(e.contains(&format!("on {}", via.name)), "{e}");
+    }
+    // Anthropic sends `claude-opus-5.5` as `claude-opus-5-5`: two spellings, one id.
+    let spelled = [
+        "x/claude-opus-5.5".to_string(),
+        "claude-opus-5-5".to_string(),
+    ];
+    assert!(resolve::routes(&c, &spelled, Some(&wire::ANTHROPIC)).is_err());
+    assert!(resolve::routes(&c, &spelled, Some(&wire::OPENROUTER)).is_ok());
 }
 
 /// Only OpenRouter may set `reasoning_only`, so a leak here would go unflagged.
@@ -6462,16 +7354,35 @@ fn an_unknown_panel_names_the_panels_that_exist() {
 }
 
 #[test]
-fn an_unknown_panel_lists_each_name_once_with_the_aliases() {
+fn an_unknown_panel_lists_each_name_once() {
     let mut c = empty_cfg();
     for name in ["fast", "zzz"] {
         c.panels.insert(name.into(), vec!["a/one".into()]);
     }
     let err = super::resolve::panel_slugs(&c, &["@nope".into()], &[]).unwrap_err();
-    assert!(
-        err.ends_with("(have: @default, @fast, @sota, @zzz)"),
-        "{err}"
-    );
+    assert!(err.ends_with("(one of: @default, @fast, @zzz)"), "{err}");
+}
+
+// `@fast` on the OpenRouter key alone: its Anthropic seat is not routed direct, has no rate to
+// need, and is a different member from `@default`'s direct Opus.
+#[test]
+fn the_fast_panel_routes_every_seat_through_openrouter() {
+    let c = empty_cfg();
+    let fast = panel_slugs(&c, &["@fast".into()], &[]).unwrap();
+    let routed = resolve::routes(&c, &fast, None).unwrap();
+    assert!(routed.iter().all(|(w, _)| w.name == "openrouter"));
+    let (w, bare) = routed[3];
+    assert_eq!(bare, "anthropic/claude-haiku-5.5");
+    assert_eq!(resolve::rate_of(&c, w, bare), None);
+
+    let both = panel_slugs(&c, &["@default".into(), "@fast".into()], &[]).unwrap();
+    let wires: Vec<&str> = resolve::routes(&c, &both, None)
+        .unwrap()
+        .iter()
+        .map(|(w, _)| w.name)
+        .collect();
+    assert_eq!(wires.iter().filter(|w| **w == "anthropic").count(), 1);
+    assert_eq!(wires.len(), 8, "no seat was merged or refused");
 }
 
 #[test]
@@ -6489,7 +7400,7 @@ fn every_wire_names_its_own_key_and_no_two_share_one() {
             );
         }
         // `env_of` reads the field, not a copy of it.
-        assert_eq!(resolve::env_of(w.name), w.env);
+        assert_eq!(wire::env_of(w.name), w.env);
         assert!(
             cfg::check_key(w.name, &format!("{}0123456789", w.key_prefix)).is_ok(),
             "{} refused its own prefix",
@@ -6501,4 +7412,26 @@ fn every_wire_names_its_own_key_and_no_two_share_one() {
             assert!(e.contains(other.key_prefix), "{e}");
         }
     }
+}
+
+/// With no time left a search is not sent, and it is not billed.
+#[test]
+fn a_search_with_no_time_left_is_not_sent() {
+    static DOWN: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let agent = ureq::Agent::new_with_config(ureq::config::Config::builder().proxy(None).build());
+    let tool = search::Tool {
+        agent: &agent,
+        // Nothing listens here: a search that was sent would report a refused connection.
+        base: "http://127.0.0.1:1",
+        key: "k",
+        timeout: std::time::Duration::from_secs(10),
+        down: &DOWN,
+    };
+    let (found, billable) = tool.search("q", std::time::Duration::ZERO);
+    assert!(
+        matches!(&found, search::Found::Failed(m) if m == "(search error: time limit reached)"),
+        "{}",
+        found.render()
+    );
+    assert!(!billable);
 }

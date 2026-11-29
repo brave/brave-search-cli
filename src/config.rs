@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 // ── Config struct ────────────────────────────────────────────────────
@@ -40,8 +40,8 @@ fn legacy_key_path() -> Option<PathBuf> {
 
 // ── Load / save ──────────────────────────────────────────────────────
 
-/// Loads the JSON config file. Returns `Config::default()` when the file is empty or the
-/// default path does not exist; any other failure is an error.
+/// Loads the JSON config file. Returns `Config::default()` when the default
+/// path does not exist. Returns an error for any other failure.
 pub fn load_config(override_path: Option<&Path>) -> Result<Config, String> {
     let is_explicit = override_path.is_some();
     let path = match resolve_config_path(override_path) {
@@ -94,8 +94,9 @@ fn save_config(config: &Config, override_path: Option<&Path>) -> io::Result<()> 
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("config path has no parent directory"))?;
-    // Tighten the default dir on every save (a restore can leave it 0755) and any dir we
-    // create, never an existing `--config` parent. Probed before `create_dir_all` creates it.
+    // Tighten the default dir every save (a restore can leave it 0755) and any dir we
+    // create, never an existing `--config` parent. Probed before `create_dir_all`, which
+    // would make every dir look pre-existing.
     #[cfg(unix)]
     let tighten = !dir.as_os_str().is_empty() && (override_path.is_none() || !dir.exists());
     fs::create_dir_all(dir)?;
@@ -107,8 +108,9 @@ fn save_config(config: &Config, override_path: Option<&Path>) -> io::Result<()> 
 
     let contents = serde_json::to_string_pretty(config).map_err(io::Error::other)?;
 
-    // Temp + rename: atomic, 0600 applies because the file is new, and a symlink at `path` is
-    // replaced, not written through. The clock only guards a recycled pid's leftover.
+    // Temp + rename: atomic, and 0600 sticks because the file is new — `OpenOptions::mode`
+    // is a no-op on an existing file. A symlink at `path` is replaced, not written through.
+    // Pid is unique among live saves; the clock only guards a recycled pid's leftover.
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -157,15 +159,16 @@ fn remove_legacy_key_file() {
 /// On save failure the legacy file is left in place.
 pub fn migrate_legacy_key(key: &str, config_path: Option<&Path>) -> io::Result<()> {
     save_api_key(key, config_path)?;
-    // `--config` does not redirect the legacy path; default runs may still need that key.
+    // `--config` cannot redirect the legacy path, so removing it while saving elsewhere
+    // would delete a key the default runs still need.
     if config_path.is_none() {
         remove_legacy_key_file();
     }
     Ok(())
 }
 
-/// Validates an API key before saving. A non-ASCII byte (a pasted NBSP) would otherwise 401 in
-/// a way `show-key` cannot reveal.
+/// Validates an API key before saving. A non-ASCII byte — a non-breaking space from a
+/// copy-paste — survives every later check and 401s in a way `show-key` cannot explain.
 pub(crate) fn validate_api_key(key: &str) -> io::Result<()> {
     if key.len() < 8 {
         return Err(io::Error::other(
@@ -185,8 +188,8 @@ fn save_api_key(key: &str, config_path: Option<&Path>) -> io::Result<()> {
     let trimmed = key.trim();
     validate_api_key(trimmed)?;
     let mut config = load_config(config_path).unwrap_or_else(|e| {
-        // An absent `--config` target is a first run; a failed stat is not. (A missing
-        // default config never reaches here.)
+        // Only a `--config` target that is genuinely absent is a normal first run; a stat
+        // that fails is not, and a missing *default* config never reaches this closure.
         if config_path.is_none_or(|p| p.try_exists().unwrap_or(true)) {
             eprintln!("warning: {e}; other settings may be reset");
         }
@@ -243,11 +246,7 @@ fn read_key_line() -> Result<String, String> {
     eprint!("Paste your API key: ");
     io::stderr().flush().ok();
 
-    let mut line = String::new();
-    io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
+    let line = crate::tty::read_line().map_err(|e| e.to_string())?;
     if hidden.is_some() {
         eprintln!();
     }
@@ -360,6 +359,8 @@ pub fn handle_config(cmd: &super::ConfigCmd, config_path: Option<&Path>) {
         }
     }
 }
+
+// ── Tests ────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[path = "config_tests.rs"]

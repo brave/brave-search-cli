@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[cfg(unix)]
+include!("../tests/common/modes.rs");
+
 /// True when no save left a temp file behind in `dir`.
 #[cfg(unix)]
 fn no_temps(dir: &Path) -> bool {
@@ -565,9 +568,8 @@ fn parse_timeout_negative_rejected() {
 #[test]
 fn load_config_override_permission_denied_returns_err() {
     use std::os::unix::fs::PermissionsExt;
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
-        return; // root reads through any mode
+    if !modes_bind() {
+        return;
     }
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("config.json");

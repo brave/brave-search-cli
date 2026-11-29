@@ -31,7 +31,7 @@ jobs:
 
       - run: cargo clippy --all-targets -- -D warnings
 
-  # Every platform the release ships; cfg(unix) code hides warnings from the Linux clippy.
+  # Every platform the release ships: the Linux clippy does not compile the non-unix code.
   test:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -50,7 +50,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - run: cargo clippy --all-targets -- -D warnings
-        if: runner.os != 'Linux' # check lints Linux
+        if: runner.os != 'Linux' # the check job lints Linux
 
       - run: cargo test --no-fail-fast
 

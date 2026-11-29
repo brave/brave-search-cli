@@ -122,7 +122,7 @@ if ($Version -match "^[vV](?<num>.+)$") {
 }
 
 # Anchored: the version is interpolated into the download URL and a temp path.
-if (-not ($versionNum -match "^[0-9]+\.[0-9]+\.[0-9]+$")) {
+if (-not ($versionNum -match "^[0-9]+\.[0-9]+\.[0-9]+\z")) {
     Fail "invalid version format: $Version" "expected vX.Y.Z (e.g., v1.0.0)"
 }
 

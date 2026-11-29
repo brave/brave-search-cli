@@ -4,6 +4,9 @@ use std::time::Duration;
 
 use super::*;
 
+#[cfg(unix)]
+include!("../../tests/common/modes.rs");
+
 /// A run's state comes from its artifacts, and the phase is chosen, never echoed from them.
 #[test]
 fn a_runs_state_is_read_from_its_artifacts_and_never_echoed_from_them() {
@@ -32,18 +35,25 @@ fn a_runs_state_is_read_from_its_artifacts_and_never_echoed_from_them() {
     assert_eq!(run_state(tmp.path()).phase, "unknown");
 }
 
+/// `target` for `bx council status <given>`.
+fn target_of(given: &str) -> std::path::PathBuf {
+    let cmd = <CouncilArgs as clap::Args>::augment_args(clap::Command::new("council"));
+    let m = cmd.get_matches_from(["council", "status", given]);
+    target(&<CouncilArgs as clap::FromArgMatches>::from_arg_matches(&m).unwrap()).unwrap()
+}
+
 /// A bare run id names the state-root run; anything else is a path used as given.
 #[test]
 fn a_bare_run_id_resolves_under_the_state_root_and_a_path_does_not() {
     let id = crate::council::util::run_id();
-    let resolved = run_dir(std::path::PathBuf::from(&id)).unwrap();
+    let resolved = target_of(&id);
     assert!(resolved.ends_with(&id), "{resolved:?}");
     assert!(
         resolved.parent().is_some_and(|p| p.ends_with("council")),
         "{resolved:?}"
     );
     let given = std::path::PathBuf::from("/tmp").join(&id);
-    assert_eq!(run_dir(given.clone()).unwrap(), given);
+    assert_eq!(target_of(given.to_str().unwrap()), given);
 
     // Only the run-id format counts, not its length.
     for impostor in [
@@ -52,7 +62,7 @@ fn a_bare_run_id_resolves_under_the_state_root_and_a_path_does_not() {
         "20260903_120000-abcdef", // the wrong separator
     ] {
         assert_eq!(
-            run_dir(std::path::PathBuf::from(impostor)).unwrap(),
+            target_of(impostor),
             std::path::PathBuf::from(impostor),
             "{impostor} is not a run id and must be used as given"
         );
@@ -64,8 +74,7 @@ fn a_bare_run_id_resolves_under_the_state_root_and_a_path_does_not() {
 #[test]
 fn a_run_id_with_a_trailing_slash_is_a_path_not_a_state_root_run() {
     for given in ["20260101-120000-abcdef/", "20260101-120000-abcdef/."] {
-        let given = std::path::PathBuf::from(given);
-        assert_eq!(run_dir(given.clone()).unwrap(), given);
+        assert_eq!(target_of(given), std::path::PathBuf::from(given));
     }
 }
 
@@ -348,6 +357,8 @@ fn a_runs_size_counts_every_nested_file_and_no_link() {
 fn a_status_file_without_a_count_is_not_rendered_as_progress() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("status.json"), r#"{"ts":"now"}"#).unwrap();
+    let lock = format!("pid {} at now\n", std::process::id());
+    std::fs::write(tmp.path().join(super::super::run::LOCK), lock).unwrap();
     let read = run_state(tmp.path()).rendered();
     assert!(read.starts_with('\u{25cf}'), "{read:?}");
     assert!(!read.contains('/'), "no count may be invented: {read:?}");
@@ -363,24 +374,27 @@ fn a_status_file_that_is_not_an_object_is_not_a_running_run() {
     }
 }
 
-/// Staleness is the clock distance either way: a status dated far ahead is a dead run, one a
-/// second ahead (a server clock slightly fast) is still live.
+/// A run is running while its lock says so, whatever the age of its status: no lock, or one a
+/// dead run left, is stalled at once; a held lock, or a live pid before the lock is held, runs.
 #[test]
-fn a_status_dated_far_in_the_future_reads_stalled_and_a_second_ahead_running() {
+fn a_run_without_a_manifest_is_running_only_while_its_lock_is_live() {
     let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("status.json");
-    std::fs::write(&p, r#"{"max_seconds":60}"#).unwrap();
-    let at = |ahead: Duration| {
-        std::fs::File::options()
-            .write(true)
-            .open(&p)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() + ahead))
-            .unwrap();
-        run_state(tmp.path()).phase
-    };
-    assert_eq!(at(Duration::from_secs(365 * 86_400)), "stalled");
-    assert_eq!(at(Duration::from_secs(1)), "running");
+    std::fs::write(tmp.path().join("status.json"), r#"{"done":0,"total":2}"#).unwrap();
+    let lock = tmp.path().join(super::super::run::LOCK);
+    let phase = || run_state(tmp.path()).phase;
+    assert_eq!(phase(), "stalled", "no lock");
+    // Above any `pid_max`, so no process has it.
+    std::fs::write(&lock, "pid 2147483647 at now\nlocked\n").unwrap();
+    assert_eq!(phase(), "stalled", "a lock nobody holds");
+    let held = std::fs::File::options().write(true).open(&lock).unwrap();
+    held.try_lock().unwrap();
+    assert_eq!(phase(), "running", "a held lock");
+    drop(held);
+    #[cfg(unix)]
+    {
+        std::fs::write(&lock, format!("pid {} at now\n", std::process::id())).unwrap();
+        assert_eq!(phase(), "running", "a live pid that has not locked yet");
+    }
 }
 
 /// Expired rosters (and the writer's temps) are swept; fresh ones, foreign files and look-alikes
@@ -544,9 +558,8 @@ fn a_name_that_is_not_utf8_is_not_reported_as_destroyed() {
 #[test]
 fn an_entry_prune_cannot_stat_is_not_reported_as_destroyed() {
     use std::os::unix::fs::PermissionsExt;
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
-        return; // root stats through any mode
+    if !modes_bind() {
+        return;
     }
     let tmp = tempfile::tempdir().unwrap();
     let run = tmp.path().join("run");
@@ -593,7 +606,8 @@ fn every_listed_task_name_is_ascii() {
     std::fs::write(tmp.path().join("café.md"), "x {doc}").unwrap();
     std::fs::write(tmp.path().join("mine.md"), "x {doc}").unwrap();
     let _dir = task::dir_for_test(tmp.path());
-    let names: Vec<String> = task::on_disk_rows().into_iter().map(|(n, _)| n).collect();
+    let rows = task::on_disk_rows().unwrap();
+    let names: Vec<&str> = rows.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["mine"]);
 }
 
@@ -624,8 +638,8 @@ fn every_wire_in_the_table_has_its_own_key_slot() {
     }
 }
 
-/// A held lock is a live run, and an unheld one its writer held a dead one, whatever pid it names:
-/// ours is always live. Runs everywhere, so Windows' `LockFileEx` is covered too.
+/// A held lock is a live holder's. Unheld and saying `locked`, it is a dead holder's, whatever pid
+/// it names: ours is always live. Runs everywhere, so Windows' `LockFileEx` is covered too.
 #[test]
 fn a_lock_is_judged_by_its_holder_before_its_pid() {
     let tmp = tempfile::tempdir().unwrap();
@@ -647,4 +661,62 @@ fn a_lock_is_judged_by_its_holder_before_its_pid() {
     assert!(writer_alive(&lock), "held by a live run");
     drop(holder);
     assert!(!writer_alive(&lock), "released by a run that held it");
+}
+
+/// What `run::lock` writes is judged by its holder, never by its pid (ours, always live): alive
+/// while the handle lives, dead once it is dropped. `prune` drops the handle at once, so the lock
+/// a killed prune leaves never keeps a run. The guard unlinks the name.
+#[test]
+fn a_lock_from_run_lock_is_dead_once_unheld_whatever_its_pid() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(super::super::run::LOCK);
+    let (name, held) = super::super::run::lock(tmp.path()).unwrap();
+    assert!(writer_alive(&path), "held");
+    drop(held);
+    assert!(!writer_alive(&path), "unheld, and it says locked");
+    assert!(super::super::run::lock(tmp.path()).is_err(), "taken twice");
+    drop(name);
+    assert!(!path.exists());
+}
+
+/// No proof of death keeps the run: no lock to read, no text, text that is not a pid, or our own
+/// live pid with no `locked` line.
+#[test]
+fn a_lock_that_proves_nothing_is_alive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lock = tmp.path().join(super::super::run::LOCK);
+    assert!(writer_alive(&lock), "absent");
+    for text in [String::new(), "locked".into(), "pid x\n".into()] {
+        std::fs::write(&lock, &text).unwrap();
+        assert_eq!(writer_alive(&lock), text != "locked", "{text:?}");
+    }
+    #[cfg(unix)]
+    {
+        std::fs::write(&lock, format!("pid {} at T\n", std::process::id())).unwrap();
+        assert!(writer_alive(&lock), "own pid");
+        std::fs::write(&lock, "pid 2147483647 at T\n").unwrap();
+        assert!(!writer_alive(&lock), "a pid no process has");
+    }
+}
+
+/// A second probe of a dead lock, made while the first still holds its file lock, reads the
+/// holder as dead too. The pid is ours, so only the file lock can give that answer.
+#[test]
+fn two_probes_of_a_dead_lock_do_not_see_each_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lock = tmp.path().join(super::super::run::LOCK);
+    std::fs::write(&lock, format!("pid {} at T\nlocked\n", std::process::id())).unwrap();
+    let probe = std::fs::File::open(&lock).unwrap();
+    probe.try_lock_shared().unwrap();
+    assert!(!writer_alive(&lock), "another probe is not a holder");
+}
+
+/// A word with no arm in `dispatch` is an error, since a panic would end with no exit code.
+#[test]
+fn a_word_dispatch_does_not_know_is_an_error() {
+    let cmd = <CouncilArgs as clap::Args>::augment_args(clap::Command::new("council"));
+    let m = cmd.get_matches_from(["council", "nope"]);
+    let a = <CouncilArgs as clap::FromArgMatches>::from_arg_matches(&m).unwrap();
+    let e = dispatch("nope", &a, "").unwrap_err();
+    assert!(e.contains("'nope' has no handler"), "{e}");
 }

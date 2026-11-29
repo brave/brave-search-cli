@@ -1,13 +1,14 @@
-//! The types shared by the loop, the gate and the three wires.
+//! The types shared by the member loop, the delivery check and the three providers.
 //!
-//! Only `Item::Assistant` is opaque: every provider needs its own turn back byte for byte, and
-//! `serde_json::Value` re-sorts keys and re-renders numbers. Our own items stay typed.
+//! `Item::Assistant` holds the provider's response as raw JSON, because a provider must get it
+//! back byte for byte and `serde_json::Value` reorders keys and reformats numbers. The other
+//! items are typed.
 
 use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::time::Duration;
 
-/// Reasoning effort. `as_str` indexes `ALL`, so the variant order *is* the array order.
+/// Reasoning effort. `as_str` indexes `ALL`, so the variants must keep `ALL`'s order.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Effort {
     Off,
@@ -41,8 +42,8 @@ impl Effort {
     }
 }
 
-/// Token and money counters. Every counter but `prompt` and `completion` is `Option`: a missing
-/// count must never read as zero.
+/// Token counts and costs, for one round or summed over a member. A count or price the provider
+/// omitted is `None`, except `prompt` and `completion`, which are then 0.
 #[derive(Clone, Copy, Default)]
 pub struct Usage {
     pub prompt: u64,
@@ -50,20 +51,20 @@ pub struct Usage {
     pub reasoning: Option<u64>,
     pub cache_read: Option<u64>,
     pub cache_write: Option<u64>,
-    /// OpenRouter's `usage.cost`: what the account was charged.
+    /// OpenRouter's `usage.cost`, the amount billed to the account.
     pub cost: Option<f64>,
     pub is_byok: Option<bool>,
     pub upstream: Option<f64>,
-    /// Some billed turn reported no price, so the total is a subtotal.
+    /// A billed round reported no price, so the total is incomplete.
     pub cost_incomplete: bool,
-    /// Some price was clamped by [`Usage::clamp_cost`]. The total sits above the true charge, so
-    /// it is unknown, not even a floor.
+    /// A price was clamped by [`Usage::clamp_cost`], so `run::price` reports the cost as unknown.
     pub cost_clamped: bool,
 }
 
 impl Usage {
-    /// Bounds a reported output before it is summed or priced, at `cap` × [`PARALLEL_LEGS`]:
-    /// parallel-reasoning models honestly bill past their cap. Reasoning is part of the output.
+    /// Bounds the reported output tokens at `cap` × [`PARALLEL_LEGS`] before they are summed or
+    /// priced. A model that reasons in parallel can bill more than `cap`. Reasoning tokens are
+    /// part of the output.
     pub fn clamp_completion(mut self, cap: u32) -> Usage {
         self.completion = self
             .completion
@@ -72,21 +73,20 @@ impl Usage {
         self
     }
 
-    /// Bounds a reported price at [`MAX_TURN_USD`]: a finite `1e305` would otherwise saturate the
-    /// shared spend and pin the whole panel at `--max-usd`. Clamping tokens cannot reach a price
-    /// OpenRouter reports rather than derives.
+    /// Bounds a reported price at [`MAX_TURN_USD`], so a sum of prices stays finite. The token
+    /// clamps do not cover it: OpenRouter reports this price, and we do not compute it.
     pub fn clamp_cost(mut self) -> Usage {
         let over = |v: &Option<f64>| v.is_some_and(|v| v > MAX_TURN_USD);
-        // `bill` still charges the clamp; `run::price` publishes nothing for it.
+        // `Member::account` still counts the clamped price against `--max-usd`.
         self.cost_clamped |= over(&self.cost) || over(&self.upstream);
         self.cost = self.cost.map(|v| v.min(MAX_TURN_USD));
         self.upstream = self.upstream.map(|v| v.min(MAX_TURN_USD));
         self
     }
 
-    /// Bounds reported input, which `computed_usd` prices, by the conversation's byte ceiling:
-    /// bytes bound tokens. Not the body's length, which under chaining is one nudge. The cache
-    /// counters are shares of `prompt`.
+    /// Bounds the reported input tokens, which `computed_usd` prices, by `ceiling` bytes: a
+    /// conversation has at most one token a byte. The request body is no bound, since a chained
+    /// request carries the newest items alone. The cache counts are parts of `prompt`.
     pub fn clamp_prompt(mut self, ceiling: u64) -> Usage {
         self.prompt = self.prompt.min(ceiling);
         self.cache_read = self.cache_read.map(|v| v.min(self.prompt));
@@ -111,19 +111,19 @@ impl Usage {
                 *dst = Some(dst.unwrap_or(0.0) + v);
             }
         }
-        // Sticky: one such round taints the member's total.
+        // One such round marks the member's total.
         self.cost_incomplete |= o.cost_incomplete;
         self.cost_clamped |= o.cost_clamped;
-        // A real OR, not `Option::or`: one BYOK round makes the member BYOK.
+        // One BYOK round makes the member BYOK.
         self.is_byok = match (self.is_byok, o.is_byok) {
             (Some(a), Some(b)) => Some(a || b),
             (a, b) => a.or(b),
         };
     }
 
-    /// The price to publish. Under BYOK it is OpenRouter's fee plus `upstream`, what your own key
-    /// was charged, and needs both; otherwise `cost` alone, since `upstream` is BYOK-only. A
-    /// missing figure is unknown, never zero.
+    /// The cost to report. Under BYOK it is OpenRouter's fee (`cost`) plus `upstream`, the amount
+    /// billed to the user's own provider key, and `None` unless both are present. Otherwise it is
+    /// `cost`.
     pub fn spent(&self) -> Option<f64> {
         match self.is_byok {
             Some(true) => match (self.cost, self.upstream) {
@@ -134,8 +134,8 @@ impl Usage {
         }
     }
 
-    /// What `--max-usd` is charged: every half of a BYOK bill that was reported. Unlike
-    /// [`Usage::spent`], half a bill counts, because charging errs towards stopping.
+    /// The amount counted against `--max-usd`. Under BYOK it is whichever of `cost` and
+    /// `upstream` was reported, where [`Usage::spent`] needs both.
     pub fn floor(&self) -> Option<f64> {
         match self.is_byok {
             Some(true) => (self.cost.is_some() || self.upstream.is_some())
@@ -144,30 +144,32 @@ impl Usage {
         }
     }
 
-    /// Marks the bill incomplete when a turn that `generated` text or a call reported no usage
-    /// at all: an absent `usage` parses to zeros.
+    /// Marks the cost incomplete when a round that `generated` text or a tool call reported no
+    /// price and a zero input or output count. An absent count parses as zero.
     pub fn metered(mut self, generated: bool) -> Self {
-        if generated && self.prompt == 0 && self.completion == 0 && self.cost.is_none() {
+        if generated && (self.prompt == 0 || self.completion == 0) && self.cost.is_none() {
             self.cost_incomplete = true;
         }
         self
     }
 }
 
-/// Why the turn ended. Only `Done` is usable; whether it asked for tools is `Turn.calls`.
+/// Why a response ended. Only `Done` is finished. `Turn.calls` holds any tool calls.
 pub enum Stop {
     Done,
     Truncated,
-    /// The input filled the context window: no output cap can fix it, so it never escalates.
+    /// The input filled the context window, which a higher output limit cannot fix.
     OverContext,
     Refused,
-    /// Transient; the loop sleeps and re-sends.
+    /// A failure that can pass. The loop sends the request again.
     Retry(String),
-    /// Terminal; the member is over.
+    /// A failure that ends the member.
     Fatal(String),
+    /// `--max-usd` allowed no further request, so none was sent. Holds `Member::capped`'s reason.
+    Capped(&'static str),
 }
 
-/// `name` says which tool was asked for; the arguments alone cannot.
+/// A tool call. `name` is checked, since a model can ask for a tool that does not exist.
 pub struct Call {
     pub id: String,
     pub name: String,
@@ -179,20 +181,21 @@ pub struct Turn {
     pub calls: Vec<Call>,
     pub stop: Stop,
     pub usage: Usage,
-    /// The provider's own turn, verbatim. `None` on any stop the loop cannot echo.
+    /// The provider's response, verbatim, for [`Conv::advance`].
     pub raw: Option<Box<RawValue>>,
     /// OpenAI's `response.id`, set only when the response says `completed`.
     pub chain: Option<String>,
     pub served_model: Option<String>,
     pub provider: Option<String>,
-    /// The HTTP status, so nothing re-derives it from provider text.
+    /// The HTTP status, or the status that stands for the failure's class (see
+    /// [`Turn::failed`]). The exit code and `action` read it in place of the provider's message.
     pub status: Option<u16>,
-    /// `text` came from the reasoning channel: a billed draft, never an answer.
+    /// `text` came from the reasoning channel. It is kept as a draft and is not a reply.
     pub reasoning_only: bool,
 }
 
 impl Turn {
-    /// A turn with no usable answer.
+    /// A response with no text, ended by `stop`.
     pub fn stopped(stop: Stop) -> Self {
         Turn {
             text: String::new(),
@@ -208,20 +211,19 @@ impl Turn {
         }
     }
 
-    /// The status the turn came from; a stop that never reached a server has none.
-    pub fn at(mut self, status: u16) -> Self {
-        self.status = Some(status);
-        self
+    /// A failed response from a server. `status` decides the exit code and `action`, so the
+    /// caller passes the status of the failure's class when it differs: 402 for a 429 about
+    /// billing. `usage` is what the response reported, since an error inside a 200 is billed.
+    pub fn failed(stop: Stop, status: u16, usage: Usage) -> Self {
+        Turn {
+            usage,
+            status: Some(status),
+            ..Turn::stopped(stop)
+        }
     }
 
-    /// The usage a stopped turn still consumed: an error on a 200 is billed too.
-    pub fn billed(mut self, usage: Usage) -> Self {
-        self.usage = usage;
-        self
-    }
-
-    /// The paid text a stopped turn still carried, kept as a draft, never an answer. Its kind
-    /// travels with it, so a scratchpad cannot outrank a real answer.
+    /// Adds the text a failed response carried, to keep as a draft. `reasoning_only` goes with
+    /// it, so reasoning text cannot replace a reply.
     pub fn salvaged(mut self, text: Option<String>, reasoning_only: bool) -> Self {
         self.text = text.unwrap_or_default();
         self.reasoning_only = reasoning_only;
@@ -230,7 +232,7 @@ impl Turn {
 }
 
 pub enum Item {
-    /// The task and subject: index 0, byte-stable, the cache prefix.
+    /// The prompt (task and subject). It is item 0 and never changes, so a provider can cache it.
     Seed(Cow<'static, str>),
     Assistant(Box<RawValue>),
     Result {
@@ -241,23 +243,24 @@ pub enum Item {
     Nudge(Cow<'static, str>),
 }
 
-/// One echoed turn: half of `MAX_BODY`, far more than the largest generation can spell.
+/// The largest response `Conv` stores: half of `MAX_BODY`.
 const MAX_ECHO_BYTES: usize = 4 * 1024 * 1024;
+const _: () = assert!(super::MAX_BODY > MAX_ECHO_BYTES as u64);
 
-/// How many generations one request may bill for: parallel-reasoning models report the sum of
-/// their threads, with headroom over the four they run.
+/// How many times its output limit one request may bill. A model that reasons in parallel
+/// reports the sum of its threads.
 pub const PARALLEL_LEGS: u64 = 8;
 
-/// The most one generation may be reported to have cost. See [`Usage::clamp_cost`].
+/// The highest value accepted for a price a round reports. Under BYOK a round reports two. See
+/// [`Usage::clamp_cost`].
 const MAX_TURN_USD: f64 = 10_000.0;
 
-/// The most one member's conversation may occupy, whatever its flags say. `Member::run` sizes
-/// the budget from caller-supplied steps, cap and searches; this keeps their product a bound.
+/// The most bytes a conversation may hold after the seed. `Member::run` sizes the limit from the
+/// steps, the output limit and the searches, which the user sets; this bounds the result.
 const MAX_CONV_BYTES: usize = 32 * 1024 * 1024;
 
-/// Whether a provider's turn is a container every wire can splice back: a non-empty object, or
-/// a non-empty array whose every element is one. Any empty or non-object element 400s every
-/// remaining round.
+/// Whether a provider's response can be sent back: a non-empty JSON object, or a non-empty array
+/// of them, within [`MAX_ECHO_BYTES`]. Anything else would fail every later round.
 fn usable(t: &str) -> bool {
     let t = t.trim();
     if t.len() > MAX_ECHO_BYTES {
@@ -271,9 +274,9 @@ fn usable(t: &str) -> bool {
     }
 }
 
-/// A JSON object with at least one key, by one shallow parse that never re-renders the bytes.
+/// Whether `t` is a JSON object with at least one key. The parse skips the values.
 fn filled_object(t: &str) -> bool {
-    // Owned keys: a `&str` cannot borrow one spelled with an escape.
+    // The keys are `String`s, since a `&str` cannot borrow a key that holds an escape.
     serde_json::from_str::<std::collections::BTreeMap<String, serde::de::IgnoredAny>>(t.trim())
         .is_ok_and(|m| !m.is_empty())
 }
@@ -285,16 +288,15 @@ pub struct Conv {
     pub chain: Option<String>,
     /// How many items the server already holds. Read only while `!params.stateless`.
     pub sent: usize,
-    /// Bytes of every item stored so far, against the budget below.
+    /// The size of every stored item, in bytes.
     bytes: usize,
-    /// What every item together may occupy, in bytes: every stored turn is re-sent every round,
-    /// so the upload is otherwise the triangular sum. Set by `Member::run`.
+    /// The limit on `bytes`, set by `Member::run`. It bounds each round's upload, since every
+    /// stored item is sent again each round.
     budget: usize,
 }
 
 impl Conv {
-    /// Clamps `budget` to [`MAX_CONV_BYTES`] past the seed, never below it, so round one can
-    /// always be sent. The seed counts against the budget.
+    /// Limits `budget` to the seed plus [`MAX_CONV_BYTES`]. The seed counts toward `budget`.
     pub fn new(seed: String, budget: usize) -> Self {
         let ceiling = seed.len().saturating_add(MAX_CONV_BYTES);
         let mut c = Conv {
@@ -305,28 +307,23 @@ impl Conv {
         c
     }
 
-    /// Echoes the provider's turn if [`usable`]; if it chained, marks everything so far
-    /// server-held. Returns whether it was stored: results must not follow a turn that was not.
+    /// Stores the provider's response if [`usable`]. A `chain` marks every item so far as held by
+    /// the server. Returns whether it was stored: no search result may follow one that was not.
     pub fn advance(&mut self, raw: Option<Box<RawValue>>, chain: Option<String>) -> bool {
-        let offered = raw.is_some();
-        let stored = if let Some(r) = raw.filter(|r| usable(r.get())) {
-            self.push(Item::Assistant(r));
-            true
-        } else {
-            false
-        };
-        // Dropping a turn also drops the chain: the server would still hold its unanswered calls.
-        if offered && !stored {
+        let Some(r) = raw.filter(|r| usable(r.get())) else {
+            // The server still holds this response and its unanswered tool calls, so the chain
+            // is dropped.
             self.go_stateless();
             return false;
-        }
+        };
+        self.push(Item::Assistant(r));
         if chain.is_some() {
             (self.chain, self.sent) = (chain, self.items.len());
         }
-        stored
+        true
     }
 
-    /// The only way an item enters, so the running total cannot be skipped.
+    /// Every item is added here, which keeps `bytes` exact.
     pub fn push(&mut self, item: Item) {
         self.bytes = self.bytes.saturating_add(match &item {
             Item::Seed(s) | Item::Nudge(s) => s.len(),
@@ -340,85 +337,81 @@ impl Conv {
         self.bytes
     }
 
-    /// Checked before a round is sent, so the round that would overflow is never paid for.
+    /// Whether the conversation reached its limit. Checked before each round is sent.
     pub fn full(&self) -> bool {
         self.bytes >= self.budget
     }
 
-    /// `Usage::clamp_prompt`'s input ceiling: the conversation sent is under `budget`, and the
-    /// echo bound is slack.
+    /// The bound `Usage::clamp_prompt` uses. A conversation that is sent is smaller than
+    /// `budget`; [`MAX_ECHO_BYTES`] is added as a margin.
     pub fn ceiling(&self) -> u64 {
         self.budget.saturating_add(MAX_ECHO_BYTES) as u64
     }
 
-    /// The server holds nothing any more, so `chain` and `sent` reset together: a suffix with no
-    /// chain has no beginning.
+    /// Forgets what the server holds. `chain` and `sent` reset together, since `sent` counts the
+    /// items the chain covers.
     pub fn go_stateless(&mut self) {
         self.chain = None;
         self.sent = 0;
     }
 
-    /// The cache breakpoint: our newest item, so the whole previous prefix is a cache read.
+    /// The cache breakpoint's index: our newest item, so everything before it is a cache read.
     pub fn mark(&self, on: bool) -> Option<usize> {
-        on.then(|| {
-            self.items
-                .iter()
-                .rposition(|i| !matches!(i, Item::Assistant(_)))
-        })
-        .flatten()
+        self.items
+            .iter()
+            .rposition(|i| on && !matches!(i, Item::Assistant(_)))
     }
 
-    /// The same among text items only: OpenRouter's providers do not all take array-shaped
-    /// `tool` content, which a marked tool result needs.
+    /// The same, among the seed and the nudges. A marked search result needs array-shaped `tool`
+    /// content, which some OpenRouter endpoints refuse.
     pub fn mark_text(&self, on: bool) -> Option<usize> {
-        on.then(|| {
-            self.items
-                .iter()
-                .rposition(|i| matches!(i, Item::Seed(_) | Item::Nudge(_)))
-        })
-        .flatten()
+        self.items
+            .iter()
+            .rposition(|i| on && matches!(i, Item::Seed(_) | Item::Nudge(_)))
     }
 }
 
-/// Everything a wire needs that is not conversation.
+/// What a request needs besides the conversation.
 pub struct Params {
     pub model: String,
-    /// The panel framing only; the task is `Item::Seed`, inside the cached prefix.
+    /// `PANEL_FRAMING` and a sentence about search. The task is in `Item::Seed`, which is cached.
     pub system: String,
     pub max_tokens: u32,
     pub effort: Effort,
     pub tools: bool,
     pub cache: bool,
     pub session: String,
-    /// Set after a lost chain, and never cleared: one recovery is not evidence the chain is back.
+    /// Send the whole conversation every round. Set after a lost chain and never cleared.
     pub stateless: bool,
-    /// `council.zdr`: OpenRouter's `provider.zdr`, and on OpenAI `store: false` with no chain.
+    /// `council.json`'s `zdr`: `provider.zdr` on OpenRouter, `store: false` and no chain on OpenAI.
     pub zdr: bool,
-    /// `council.providers`, sent as OpenRouter's `only`; empty leaves the choice to the router.
+    /// The endpoints pinned for this model, sent as OpenRouter's `only`. Empty lets it choose.
     pub providers: Vec<String>,
 }
 
-/// Why a reply was not published, in the order the gate checks: transport signals first.
+/// Why a reply was rejected.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reason {
     ProviderError,
     Refused,
     Truncated,
-    /// Stopped by `--max-seconds`: billed and out of clock, so retryable.
+    /// `--max-seconds` ran out. A retry can finish in time.
     Budget,
     /// The panel reached `--max-usd`.
     Cost,
-    /// The conversation outgrew its byte budget: our limit, not the provider's.
+    /// A billed round reported no price, so the member's cost under `--max-usd` is unknown.
+    Unpriced,
+    /// The conversation reached `Conv`'s byte limit. A full context window is `Truncated`.
     ContextBudget,
     Empty,
     SearchFailed,
     NoAnswer,
-    /// The reply arrived but could not be written: a local fault a retry cannot repair.
+    /// The reply could not be written to disk, which sending the request again does not fix.
     WriteFailed,
 }
 
-/// Whether re-sending the same request could answer differently: the one rule behind both
-/// `wire::by_status` and [`Reason::action`].
+/// Whether the same request can succeed when sent again. `wire::by_status` and
+/// [`Reason::action`] both use it.
 pub fn retryable(status: u16) -> bool {
     matches!(status, 408 | 409 | 429 | 500..=599)
 }
@@ -432,6 +425,7 @@ impl Reason {
             Self::Budget => "budget",
             Self::ContextBudget => "context_budget",
             Self::Cost => "max_usd",
+            Self::Unpriced => "unpriced_round",
             Self::Empty => "empty",
             Self::SearchFailed => "search_failed",
             Self::NoAnswer => "no_answer",
@@ -439,19 +433,22 @@ impl Reason {
         }
     }
 
-    /// What the caller should do next, which `hint` turns into a command. The status decides a
-    /// provider error: a 503 may clear, a 401 never will.
+    /// What the caller should do next. `output::hint` turns "retry" into a command. For a
+    /// provider error the status decides: a 503 can pass, a 401 cannot.
     pub fn action(self, status: Option<u16>) -> &'static str {
         match self {
-            // None of these changes on a re-send; a refusal re-sends the declined prompt.
-            Self::Empty | Self::Cost | Self::Truncated | Self::WriteFailed | Self::Refused => {
-                "none"
-            }
+            // The same request gives the same result.
+            Self::Empty
+            | Self::Cost
+            | Self::Unpriced
+            | Self::Truncated
+            | Self::WriteFailed
+            | Self::Refused => "none",
             Self::ProviderError => match status {
                 Some(s) if !retryable(s) => "none",
                 _ => "retry",
             },
-            // A status here is one Brave latched, a spent quota's 429 included: none clears.
+            // A status here turned search off for the whole run, and a retry meets it again.
             Self::SearchFailed if status.is_some() => "none",
             Self::SearchFailed => "retry",
             Self::Budget | Self::ContextBudget | Self::NoAnswer => "retry",
@@ -466,7 +463,7 @@ pub enum Outcome {
     Rejected {
         reason: Reason,
         error: String,
-        /// The HTTP status, carried: `error` is provider text, and this decides the exit code.
+        /// The HTTP status, which decides the exit code. `error` is the provider's text.
         status: Option<u16>,
     },
 }
@@ -477,7 +474,7 @@ impl Outcome {
     }
 }
 
-/// One row of the manifest, and the only thing the renderers see.
+/// One member's result: a row of the manifest, and what `output` renders.
 pub struct Member {
     pub model: String,
     pub served_model: Option<String>,
@@ -494,7 +491,7 @@ pub struct Member {
     pub rounds: u32,
     pub retries: u32,
     pub searches: u32,
-    /// The `searches` that reached Brave: the billable count.
+    /// The `searches` Brave answered with a 200, which it bills.
     pub brave_calls: u32,
     pub grounded: u32,
     pub search_errors: u32,
@@ -504,9 +501,9 @@ pub struct Member {
     pub transcript: Option<String>,
     pub peak_round: u64,
     pub escalations: u32,
-    /// The cap the member started under.
+    /// The output limit of the member's first request.
     pub max_tokens: u32,
-    /// The largest cap a request carried, after escalation.
+    /// The highest output limit a request carried.
     pub max_tokens_reached: u32,
     pub write_errors: u32,
     pub elapsed: Duration,

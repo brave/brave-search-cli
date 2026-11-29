@@ -13,7 +13,7 @@ use std::thread;
 use tempfile::TempDir;
 
 mod common;
-use common::{Bounded, bx_in, bx_root, finish};
+use common::{Bounded, bx_in, bx_root, finish, mkfifo, modes_bind};
 
 /// `(path, body) -> (status, json)`, decided from the request: members run in parallel, so a
 /// queue of canned replies would mix their rounds.
@@ -42,11 +42,16 @@ thread_local! {
 }
 
 fn bind() -> Listener {
-    let inner = TcpListener::bind("127.0.0.1:0").unwrap();
+    bind_at(std::net::Ipv4Addr::LOCALHOST.into()).unwrap()
+}
+
+/// `None` on a host without that address family.
+fn bind_at(ip: std::net::IpAddr) -> Option<Listener> {
+    let inner = TcpListener::bind((ip, 0)).ok()?;
     let stop = Arc::default();
     let addr = inner.local_addr().unwrap();
     STOPS.with(|s| s.borrow_mut().push(Stop(Arc::clone(&stop), addr)));
-    Listener { inner, stop }
+    Some(Listener { inner, stop })
 }
 
 impl Listener {
@@ -75,7 +80,10 @@ type Recorded = Arc<Mutex<Vec<String>>>;
 
 /// `serve`, also recording each request's request and header lines.
 fn serve_with_heads(handler: Handler) -> (u16, Recorded, Recorded) {
-    let listener = bind();
+    serve_on(bind(), handler)
+}
+
+fn serve_on(listener: Listener, handler: Handler) -> (u16, Recorded, Recorded) {
     let port = listener.local_addr().unwrap().port();
     let (seen, heads) = (Recorded::default(), Recorded::default());
     let (recorded, headed) = (Arc::clone(&seen), Arc::clone(&heads));
@@ -175,7 +183,7 @@ fn tool_call(query: &str) -> (u16, String) {
             "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
                 {"id": "c1", "function": {"name": "search",
                  "arguments": format!("{{\"query\":\"{query}\"}}")}}]}}],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 5}
+            "usage": {"prompt_tokens": 100, "completion_tokens": 5, "cost": 0.001}
         })
         .to_string(),
     )
@@ -262,6 +270,18 @@ fn bx(wire: &str, port: u16, home: &std::path::Path) -> Command {
         .env("BRAVE_SEARCH_BASE_URL", &base)
         .env("BRAVE_SEARCH_API_KEY", "brave-mock-token");
     c
+}
+
+/// Writes `council.json` in `home`: `config` plus a rate for each of `slugs`. Every run has a
+/// spending limit, which refuses a direct member with no rate.
+fn priced(home: &std::path::Path, config: &str, slugs: &[&str]) {
+    let mut v: serde_json::Value = serde_json::from_str(config).unwrap();
+    for slug in slugs {
+        v["rates"][slug] = serde_json::json!([1, 1]);
+    }
+    let cfg_dir = home.join("brave-search");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(cfg_dir.join("council.json"), v.to_string()).unwrap();
 }
 
 /// A council whose whole panel is routed over `--via openrouter` to one local mock.
@@ -385,6 +405,30 @@ fn anthropic_reply(text: &str) -> (u16, String) {
     )
 }
 
+/// `bounded_output` with no umask: under 077 every file is owner-only whatever mode the code
+/// asks for, and a test of that mode proves nothing.
+fn unmasked(c: &mut Command) -> Output {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `umask` is async-signal-safe and touches no memory.
+    unsafe {
+        c.pre_exec(|| {
+            libc::umask(0);
+            Ok(())
+        })
+    };
+    c.bounded_output()
+}
+
+/// Polls `ready` to a deadline: how a mock orders two events without a fixed sleep.
+#[track_caller]
+fn wait_until(what: &str, ready: impl Fn() -> bool) {
+    let started = std::time::Instant::now();
+    while !ready() {
+        assert!(started.elapsed().as_secs() < 60, "never happened: {what}");
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// A long, well-sectioned reply, over the 400-character floor.
 fn prose() -> String {
     "## A. ANSWER\n".to_string() + &"grounded prose with evidence. ".repeat(40)
@@ -399,7 +443,7 @@ fn a_full_panel_delivers_and_writes_every_artifact() {
     let m = r.manifest();
     assert_eq!(
         m["quorum"],
-        serde_json::json!({"delivered":2,"total":2,"required":1,"ok":true})
+        serde_json::json!({"delivered":2,"total":2,"required":2,"ok":true})
     );
     assert_eq!(m["state"], "ok");
     assert_eq!(m["members"][0]["model"], "a/one", "requested order");
@@ -575,7 +619,7 @@ fn truncation_escalates_tokens_and_never_changes_effort() {
             (
                 200,
                 serde_json::json!({"choices":[{"finish_reason":"length","message":{"content":"cut"}}],
-                                   "usage":{"prompt_tokens":1,"completion_tokens":1}})
+                                   "usage":{"prompt_tokens":1,"completion_tokens":1,"cost":0.001}})
                 .to_string(),
             )
         } else {
@@ -638,7 +682,7 @@ fn a_truncated_turn_with_a_half_written_search_call_never_reaches_brave() {
                 200,
                 serde_json::json!({"choices": [{"finish_reason": "length", "message": {
                     "tool_calls": [{"id": "c1", "function":
-                        {"name": "search", "arguments": "{\"query\":\"hal"}}]}}], "usage": {}})
+                        {"name": "search", "arguments": "{\"query\":\"hal"}}]}}], "usage": {"cost": 0.001}})
                 .to_string(),
             );
         }
@@ -660,7 +704,7 @@ fn a_400_on_an_escalated_round_ends_as_truncated_at_cap_not_provider_error() {
             (
                 200,
                 serde_json::json!({"choices":[{"finish_reason":"length",
-                    "message":{"content":"PAID DRAFT, cut off"}}],"usage":{}})
+                    "message":{"content":"PAID DRAFT, cut off"}}],"usage":{"cost":0.001}})
                 .to_string(),
             )
         } else {
@@ -688,7 +732,7 @@ fn a_400_after_a_raise_that_names_no_token_limit_stays_a_provider_error() {
             (
                 200,
                 serde_json::json!({"choices":[{"finish_reason":"length",
-                    "message":{"content":"cut off"}}],"usage":{}})
+                    "message":{"content":"cut off"}}],"usage":{"cost":0.001}})
                 .to_string(),
             )
         } else {
@@ -754,7 +798,7 @@ fn an_unknown_tool_name_is_refused_with_a_result_rather_than_executed() {
                 200,
                 serde_json::json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
                     {"id":"c9","function":{"name":"send_email","arguments":"{\"query\":\"x\"}"}}]}}],
-                    "usage":{}})
+                    "usage":{"cost":0.001}})
                 .to_string(),
             )
         }
@@ -791,7 +835,7 @@ fn unknown_tool_calls_do_not_use_up_the_per_turn_search_allowance() {
         (
             200,
             serde_json::json!({"choices":[{"finish_reason":"tool_calls",
-                "message":{"tool_calls": calls}}],"usage":{}})
+                "message":{"tool_calls": calls}}],"usage":{"cost":0.001}})
             .to_string(),
         )
     }));
@@ -846,16 +890,20 @@ fn the_budget_stops_a_stalled_round_and_the_member_is_still_reported() {
 fn every_numeric_flag_refuses_a_value_that_is_not_a_bound() {
     let (port, seen) = serve(mock(|_| reply(&prose())));
     // `=` form: clap reads a leading `-` as a flag. The dry run must refuse what the run refuses.
-    let cap = "--max-usd must be between 0 and 1000000";
-    let bad: [(&[&str], &str); 12] = [
-        (&["--max-usd", "NaN"], ""),
-        (&["--max-usd", "inf"], ""),
-        (&["--max-usd", "-1"], ""),
+    let cap = "--max-usd must be greater than 0 and at most 1000000";
+    let bad: [(&[&str], &str); 14] = [
+        (&["--max-usd", "NaN"], cap),
+        (&["--max-usd", "inf"], cap),
+        // clap reads `-1` as a flag, so this one never reaches the range check.
+        (&["--max-usd", "-1"], "unexpected argument '-1'"),
         (&["--dry-run", "--max-usd=-1"], cap),
         (&["--dry-run", "--max-usd=nan"], cap),
         (&["--dry-run", "--max-usd=-inf"], cap),
-        // A ceiling too: `1e100` is finite and non-negative.
+        // A ceiling too: `1e100` is finite and positive.
         (&["--dry-run", "--max-usd=1e100"], cap),
+        // Zero of either sign: a limit that stops every member before its first round.
+        (&["--max-usd", "0"], cap),
+        (&["--dry-run", "--max-usd=-0.0"], cap),
         (&["--min-quorum", "0"], "0 is not in 1"),
         (&["--concurrency", "0"], "0 is not in 1"),
         (&["--max-searches", "0"], "0 is not in 1"),
@@ -890,7 +938,7 @@ fn every_numeric_flag_refuses_a_value_that_is_not_a_bound() {
 /// `max_usd` in council.json never passes through clap, so `plan` bounds it the same way.
 #[test]
 fn a_negative_or_huge_max_usd_from_council_json_is_refused_before_the_dry_run() {
-    for bad in ["-1", "1e100"] {
+    for bad in ["-1", "1e100", "0", "-0.0"] {
         let dir = TempDir::new().unwrap();
         let cfg_dir = dir.path().join("brave-search");
         std::fs::create_dir_all(&cfg_dir).unwrap();
@@ -913,7 +961,10 @@ fn a_negative_or_huge_max_usd_from_council_json_is_refused_before_the_dry_run() 
             .bounded_output();
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{bad}: {err}");
-        assert!(err.contains("must be between 0 and"), "{bad}: {err}");
+        assert!(
+            err.contains("council.json: max_usd must be greater than 0 and at most"),
+            "{bad}: {err}"
+        );
     }
 }
 
@@ -927,7 +978,8 @@ fn a_bad_cap_is_named_by_where_it_came_from_and_never_in_three_hundred_digits() 
     let r = council_rated(port, r#"{"max_usd": -1}"#, &["--dry-run"]);
     assert_eq!(r.code(), 2);
     assert!(
-        r.stderr().contains("council.json max_usd must be between"),
+        r.stderr()
+            .contains("council.json: max_usd must be greater than"),
         "{}",
         r.stderr()
     );
@@ -971,12 +1023,6 @@ fn status_json_carries_both_bounds_the_run_is_measured_against() {
     assert_eq!(v["max_seconds"], 77);
     assert_eq!(v["max_usd"], 12.5);
     assert_eq!(r.manifest()["cost"]["max_usd"], 12.5);
-
-    // Uncapped: present and null, never absent.
-    let (port2, _) = serve(mock(|_| reply(&prose())));
-    let plain = council(port2, &["-m", "a/one,b/two", "--progress", "false"]);
-    let v2: serde_json::Value = serde_json::from_str(plain.read("status.json").trim()).unwrap();
-    assert!(v2["max_usd"].is_null(), "{v2}");
 }
 
 /// Held at the first chat request: its arrival proves the pre-flight write happened, and the
@@ -1143,12 +1189,7 @@ fn a_pre_flight_refusal_sends_nothing_and_exits_2() {
     );
     assert_eq!(r.code(), 2);
     // Names what happened, not the rule: "needs 2" invites a third spelling of the same model.
-    assert!(
-        r.stderr().contains("duplicate models were merged")
-            && r.stderr().contains("2 entries name one model"),
-        "{}",
-        r.stderr()
-    );
+    assert!(r.stderr().contains("are one model"), "{}", r.stderr());
     assert!(seen.lock().unwrap().is_empty(), "nothing may be sent");
 
     // Too large: only the ceiling is claimed, since one model named once runs.
@@ -1264,20 +1305,13 @@ fn a_truncated_round_followed_by_the_spend_cap_is_gated_as_cost_not_truncated() 
 #[test]
 fn a_provider_402_after_the_cap_is_spent_is_still_reported_as_the_providers_error() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-    let (b_sent, a_paid) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
-    );
-    let wait = |flag: &AtomicBool| {
-        while !flag.load(SeqCst) {
-            thread::sleep(std::time::Duration::from_millis(20));
-        }
-    };
+    let b_sent = Arc::new(AtomicBool::new(false));
+    let dir = TempDir::new().unwrap();
+    let status = dir.path().join("run/status.json");
     let (port, _) = serve(mock(move |body: &str| {
         if body.contains(r#""model":"a/one""#) {
             // Not before `b/two` has sent its round, so the cap cannot stop it unsent.
-            wait(&b_sent);
-            a_paid.store(true, SeqCst);
+            wait_until("b/two sent its round", || b_sent.load(SeqCst));
             return (
                 200,
                 serde_json::json!({
@@ -1287,28 +1321,29 @@ fn a_provider_402_after_the_cap_is_spent_is_still_reported_as_the_providers_erro
                 .to_string(),
             );
         }
-        // Answer only once `a/one`'s bill has had time to land on the shared total.
+        // Answer only once `a/one` is reported done: its bill is on the shared total by then.
         b_sent.store(true, SeqCst);
-        wait(&a_paid);
-        thread::sleep(std::time::Duration::from_secs(1));
+        wait_until("a/one was reported done", || {
+            std::fs::read_to_string(&status)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .is_some_and(|v| v["done"] == 1)
+        });
         (
             402,
             r#"{"error":{"message":"Insufficient credits","metadata":{"error_type":"payment_required"}}}"#
                 .into(),
         )
     }));
-    let r = council(
+    let out = council_in(
         port,
-        &[
-            "-m",
-            "a/one,b/two",
-            "--max-usd",
-            "0.5",
-            "--progress",
-            "false",
-        ],
+        dir.path(),
+        Some(&dir.path().join("run")),
+        &["--max-usd", "0.5"],
     );
+    let r = Run { out, dir };
     let m = r.manifest();
+    assert_eq!(m["cost"]["llm_usd"], 1.0, "the cap was not spent: {m}");
     let b = &m["members"][1];
     assert_eq!(b["reason"], "provider_error", "{b}");
     assert_eq!(b["terminated_by"], "error", "{b}");
@@ -1331,7 +1366,7 @@ fn the_text_format_is_stable_and_the_run_directory_is_private() {
     );
     let out = String::from_utf8_lossy(&r.out.stdout);
     assert!(out.starts_with("council: 2/2 delivered"), "{out}");
-    assert!(out.contains("  ok      a/one"), "{out}");
+    assert!(out.contains("  delivered  a/one"), "{out}");
 
     #[cfg(unix)]
     {
@@ -1345,15 +1380,18 @@ fn the_text_format_is_stable_and_the_run_directory_is_private() {
 }
 
 /// `--out` can point anywhere, so the umask must not decide who reads model output.
-#[cfg(unix)]
 #[test]
 fn every_artifact_is_written_owner_only() {
     use std::os::unix::fs::PermissionsExt;
     let (port, _) = serve(mock(|_| reply(&prose())));
-    let r = council(
-        port,
-        &["-m", "a/one,b/two", "--progress", "false", "--trace"],
+    let dir = TempDir::new().unwrap();
+    let out = unmasked(
+        bx("openrouter", port, dir.path())
+            .args(["council", "SUBJECT", "--via", "openrouter", "--out"])
+            .arg(dir.path().join("run"))
+            .args(["-m", "a/one,b/two", "--progress", "false", "--trace"]),
     );
+    let r = Run { out, dir };
     assert_eq!(r.code(), 0, "{}", r.stderr());
 
     let run = r.dir.path().join("run");
@@ -1470,7 +1508,7 @@ fn the_published_reply_is_the_last_one_not_the_longest_one() {
                     "content": "Let me think about this. ".repeat(400),
                     "tool_calls":[{"id":"c1","function":{"name":"search",
                                    "arguments":"{\"query\":\"q\"}"}}]}}],
-                    "usage":{}})
+                    "usage":{"cost":0.001}})
                 .to_string(),
             )
         }
@@ -1498,7 +1536,7 @@ fn a_long_draft_survives_a_short_follow_up() {
                     "content": format!("## A. FATAL\n{}", "a real finding. ".repeat(60)),
                     "tool_calls":[{"id":"c1","function":{"name":"search",
                                    "arguments":"{\"query\":\"q\"}"}}]}}],
-                    "usage":{}})
+                    "usage":{"cost":0.001}})
                 .to_string(),
             )
         }
@@ -1526,7 +1564,7 @@ fn a_finished_draft_outranks_a_longer_turn_cut_off_after_it() {
         (
             200,
             json!({"choices": [{"finish_reason": finish,
-                "message": {"content": content, "tool_calls": calls}}], "usage": {}})
+                "message": {"content": content, "tool_calls": calls}}], "usage": {"cost": 0.001}})
             .to_string(),
         )
     }));
@@ -1735,7 +1773,7 @@ fn every_tool_call_is_answered_however_many_there_are() {
             (
                 200,
                 serde_json::json!({"choices":[{"finish_reason":"tool_calls",
-                    "message":{"tool_calls": calls}}],"usage":{}})
+                    "message":{"tool_calls": calls}}],"usage":{"cost":0.001}})
                 .to_string(),
             )
         }
@@ -1764,7 +1802,6 @@ fn every_tool_call_is_answered_however_many_there_are() {
 
 /// Written through, a link would publish the subject to a file the planter chose, and a loose
 /// file would keep its mode.
-#[cfg(unix)]
 #[test]
 fn a_planted_link_or_loose_file_at_an_artifact_is_replaced_at_0600() {
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -1841,7 +1878,7 @@ fn an_append_log_that_is_not_a_plain_file_is_refused_counted_and_named() {
         match plant {
             "symlink" => std::os::unix::fs::symlink(&other, &log).unwrap(),
             "hardlink" => std::fs::hard_link(&other, &log).unwrap(),
-            "fifo" => assert!(Command::new("mkfifo").arg(&log).status().unwrap().success()),
+            "fifo" => mkfifo(&log),
             _ => std::fs::create_dir(&log).unwrap(),
         }
 
@@ -1871,7 +1908,6 @@ fn an_append_log_that_is_not_a_plain_file_is_refused_counted_and_named() {
 }
 
 /// Only a directory this command creates is its to harden.
-#[cfg(unix)]
 #[test]
 fn an_existing_out_directory_keeps_its_own_permissions() {
     use std::os::unix::fs::PermissionsExt;
@@ -1898,7 +1934,6 @@ fn an_existing_out_directory_keeps_its_own_permissions() {
 }
 
 /// The partial is then the only copy of a paid-for reply.
-#[cfg(unix)]
 #[test]
 fn a_failed_member_write_keeps_the_partial_it_would_otherwise_delete() {
     let (port, _) = serve(mock(|_| reply(&prose())));
@@ -1923,10 +1958,12 @@ fn a_failed_member_write_keeps_the_partial_it_would_otherwise_delete() {
     assert_eq!(manifest["members"][1]["status"], "delivered");
 }
 
-#[cfg(unix)]
 #[test]
 fn a_crashed_runs_leftovers_are_never_credited_to_the_new_run() {
     use std::os::unix::fs::PermissionsExt;
+    if !modes_bind() {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let run = dir.path().join("run");
     std::fs::create_dir_all(&run).unwrap();
@@ -1944,10 +1981,6 @@ fn a_crashed_runs_leftovers_are_never_credited_to_the_new_run() {
         .arg(&run)
         .bounded_output();
     std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
-    if run.join("manifest.json").exists() {
-        eprintln!("skipped: this process writes into a 0o500 directory (root?)");
-        return;
-    }
     let m: serde_json::Value = serde_json::from_slice(&out.stdout).expect("manifest on stdout");
     let member = &m["members"][0];
     assert!(member.get("file").is_none(), "{member}");
@@ -1982,9 +2015,17 @@ fn an_exhausted_member_reports_the_retries_it_actually_made() {
     assert_eq!(chats, 8, "one initial request plus MAX_RETRIES, twice");
 }
 
-/// Answers the free probes, then cuts every inference response off mid-body: 50,000 bytes
-/// promised, 20 sent. Returns the port and the count of inference requests.
+/// Cuts every inference response off mid-body: 50,000 bytes promised, 20 sent.
 fn cut_off_server() -> (u16, Arc<Mutex<usize>>) {
+    raw_server(
+        b"HTTP/1.1 200 X\r\nContent-Type: application/json\r\n\
+          Content-Length: 50000\r\nConnection: close\r\n\r\n{\"choices\":[{\"messag",
+    )
+}
+
+/// Answers the free probes, then every inference request with the bytes of `response`. Returns
+/// the port and the count of inference requests.
+fn raw_server(response: &'static [u8]) -> (u16, Arc<Mutex<usize>>) {
     let listener = bind();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(0usize));
@@ -2009,14 +2050,22 @@ fn cut_off_server() -> (u16, Arc<Mutex<usize>>) {
                     return;
                 }
                 *counter.lock().unwrap() += 1;
-                let _ = sock.write_all(
-                    b"HTTP/1.1 200 X\r\nContent-Type: application/json\r\n\
-                      Content-Length: 50000\r\nConnection: close\r\n\r\n{\"choices\":[{\"messag",
-                );
+                let _ = sock.write_all(response);
             });
         }
     });
     (port, requests)
+}
+
+/// A response that is not HTTP shows that the request was sent: its round counts and its cost
+/// is unknown, where a request that was never sent leaves the member `unbilled`.
+#[test]
+fn a_malformed_response_counts_its_round() {
+    let (port, _) = raw_server(b"NOT HTTP\r\n\r\n");
+    let r = council(port, &["-m", "a/one"]);
+    let one = &r.manifest()["members"][0];
+    assert_eq!(one["rounds"], 1, "{one}");
+    assert_eq!(one["cost"]["source"], "unknown", "{one}");
 }
 
 /// The status line arrived, so the answer was generated and billed; the mid-body `Io` error
@@ -2034,6 +2083,8 @@ fn a_response_cut_off_mid_body_is_not_paid_for_twice() {
             m["retries"], 0,
             "a delivered generation must not be re-sent"
         );
+        // A cut is a transport fault whoever cut it: a rerun may get the whole body.
+        assert_eq!(m["action"], "retry", "{m}");
     }
     assert_eq!(
         *requests.lock().unwrap(),
@@ -2074,6 +2125,8 @@ fn a_200_cut_off_mid_body_is_charged_its_worst_case_against_max_usd() {
         .bounded_output();
     let m: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(m["members"][1]["terminated_by"], "max_usd", "{m}");
+    // Its own charge crossed the cap, and the cut is still what ended it.
+    assert_eq!(m["members"][0]["reason"], "provider_error", "{m}");
     assert_eq!(*requests.lock().unwrap(), 1, "{m}");
 }
 
@@ -2176,11 +2229,11 @@ fn a_direct_member_is_priced_by_arithmetic_and_the_run_total_is_the_sum() {
         serde_json::json!({"llm_usd":0.0002,"source":"computed"})
     );
     assert_eq!(m["cost_source"], "computed");
-    // No search owes Brave a known zero; uncapped, `max_usd` is present and null.
+    // No search owes Brave a known zero.
     assert_eq!(
         m["cost"],
         serde_json::json!({"llm_usd":0.00195,"brave_usd":0.0,"cost_unknown":false,
-                           "max_usd":serde_json::Value::Null})
+                           "max_usd":10.0})
     );
     // The normalised total: Anthropic's `input_tokens` is a remainder.
     assert_eq!(
@@ -2189,16 +2242,43 @@ fn a_direct_member_is_priced_by_arithmetic_and_the_run_total_is_the_sum() {
     );
 }
 
+// A direct member with no rate, under each of the three limits, in the dry run and the run;
+// then rated, where the dry run's `rated` and the manifest's source agree.
 #[test]
-fn the_dry_run_priced_flag_and_the_manifest_cost_source_agree_for_a_direct_member() {
-    let (port, _) = serve(mock(|_| anthropic_reply(&prose())));
-    let plan: serde_json::Value =
-        serde_json::from_slice(&council_rated(port, "{}", &["--dry-run"]).out.stdout).unwrap();
-    let m = council_rated(port, "{}", &[]).manifest();
-    for (i, priced, source) in [(0, true, "computed"), (1, false, "unknown")] {
-        assert_eq!(plan["members"][i]["priced"], priced, "{plan}");
-        assert_eq!(m["members"][i]["cost"]["source"], source, "{m}");
+fn a_direct_member_with_no_rate_is_refused_whichever_limit_applies() {
+    let (port, seen) = serve(mock(|_| anthropic_reply(&prose())));
+    let rows: [(&str, &[&str], &str); 3] = [
+        ("{}", &[], "the default spending limit ($10)"),
+        ("{}", &["--max-usd", "5"], "--max-usd ($5)"),
+        (r#"{"max_usd": 3}"#, &[], "council.json max_usd ($3)"),
+    ];
+    for (config, limit, named) in rows {
+        for dry in [&["--dry-run"][..], &[]] {
+            let r = council_rated(port, config, &[limit, dry].concat());
+            assert_eq!(r.code(), 2, "{named} {dry:?}");
+            assert!(
+                r.stderr()
+                    .contains(&format!("{named} cannot apply to b/two, which has no rate")),
+                "{named} {dry:?}: {}",
+                r.stderr()
+            );
+        }
     }
+    assert!(seen.lock().unwrap().is_empty(), "a refusal sent a request");
+
+    let rated = r#"{"rates":{"b/two":[1,2]}}"#;
+    let plan: serde_json::Value =
+        serde_json::from_slice(&council_rated(port, rated, &["--dry-run"]).out.stdout).unwrap();
+    let m = council_rated(port, rated, &[]).manifest();
+    for i in 0..2 {
+        assert_eq!(plan["members"][i]["rated"], true, "{plan}");
+        assert_eq!(m["members"][i]["cost"]["source"], "computed", "{m}");
+    }
+    let cost = &plan["cost"];
+    assert_eq!(
+        (&cost["rated_members"], &cost["unrated_members"]),
+        (&2.into(), &0.into())
+    );
 }
 
 /// The biller reports usage, so completion is bounded at `PARALLEL_LEGS` times the request's cap.
@@ -2256,7 +2336,7 @@ fn a_truncated_draft_neither_labels_nor_rejects_the_text_that_replaced_it() {
     let rows = [
         // Shorter, so the draft wins round 2; the nudge's real answer replaces it.
         ("y".repeat(100), prose(), "grounded prose", true),
-        // Equal length: round 2 wins on `this >= draft`, short enough for step 6 to re-prompt,
+        // Equal length: round 2 wins as the finished text, short enough for step 6 to re-prompt,
         // and the empty nudge adds nothing.
         ("B".repeat(300), String::new(), "BBB", false),
     ];
@@ -2270,7 +2350,7 @@ fn a_truncated_draft_neither_labels_nor_rejects_the_text_that_replaced_it() {
                     serde_json::json!({
                         "choices": [{"finish_reason": "length",
                                      "message": {"content": "x".repeat(300)}}],
-                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001}
                     })
                     .to_string(),
                 )
@@ -2312,7 +2392,7 @@ fn a_retried_turn_is_clamped_exactly_like_a_delivered_one() {
                 200,
                 serde_json::json!({
                     "choices": [],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 9_000_000}
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 9_000_000, "cost": 0.001}
                 })
                 .to_string(),
             )
@@ -2348,23 +2428,23 @@ fn a_retried_turn_is_clamped_exactly_like_a_delivered_one() {
     );
 }
 
-/// A rate near `f64::MAX` overflows to infinity, which `serde_json` renders as `null`.
+/// A rate near `f64::MAX` overflows a price to infinity, which `serde_json` renders as `null`;
+/// it ran its member unpriced, with a warning. It is refused with the file, before any request.
 #[test]
-fn a_price_that_overflows_is_unknown_not_a_null_claiming_to_be_known() {
-    let (port, _) = serve(mock(|_| anthropic_reply(&prose())));
+fn a_rate_that_would_overflow_a_price_is_refused_with_the_config() {
+    let (port, seen) = serve(mock(|_| anthropic_reply(&prose())));
     let r = council_rated(
         port,
         r#"{"rates":{"anthropic/claude-opus-5.5":[1e308,1e308],"b/two":[1,2]}}"#,
         &[],
     );
-    assert_eq!(r.code(), 0, "{}", r.stderr());
-    let m = r.manifest();
-    assert_eq!(
-        m["members"][0]["cost"],
-        serde_json::json!({"llm_usd":null,"source":"unknown"})
+    assert_eq!(r.code(), 2, "{}", r.stderr());
+    assert!(
+        r.stderr().contains("rates: \"anthropic/claude-opus-5.5\""),
+        "{}",
+        r.stderr()
     );
-    assert_eq!(m["cost"]["cost_unknown"], true);
-    assert_eq!(m["cost_source"], "mixed", "one priced, one not");
+    assert!(seen.lock().unwrap().is_empty(), "a request was sent");
 }
 
 #[test]
@@ -2434,7 +2514,7 @@ fn a_truncated_draft_is_never_published_as_a_finished_answer() {
                 serde_json::json!({
                     "choices": [{"finish_reason": "length",
                                  "message": {"content": "T".repeat(1000)}}],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 1000}
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 1000, "cost": 0.001}
                 })
                 .to_string(),
             )
@@ -2495,7 +2575,7 @@ fn exhausted_retries_on_a_200_error_body_still_advise_retry() {
     let (port, _) = serve(mock(|_| {
         (
             200,
-            r#"{"choices":[{"finish_reason":"error","message":{"content":"x"}}],"usage":{}}"#
+            r#"{"choices":[{"finish_reason":"error","message":{"content":"x"}}],"usage":{"cost":0.001}}"#
                 .into(),
         )
     }));
@@ -2584,7 +2664,7 @@ fn a_malformed_search_call_is_a_failed_search_that_is_never_billed() {
                     "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
                         {"id": "c1", "function": {"name": "search",
                          "arguments": "{\"prompt\":\"wrong key\"}"}}]}}],
-                    "usage": {}
+                    "usage": {"cost": 0.001}
                 })
                 .to_string(),
             )
@@ -2674,7 +2754,7 @@ fn every_cap_still_writes_the_reply_it_already_paid_for() {
             200,
             serde_json::json!({
                 "choices": [{"finish_reason": "length", "message": {"content": d}}],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001}
             })
             .to_string(),
         )
@@ -2708,7 +2788,7 @@ fn every_cap_still_writes_the_reply_it_already_paid_for() {
                     "choices": [{"finish_reason": "tool_calls", "message": {
                         "content": "short", "tool_calls": [{"id": "c2", "function":
                             {"name": "search", "arguments": "{\"query\":\"q\"}"}}]}}],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001}
                 })
                 .to_string(),
             )
@@ -2719,7 +2799,7 @@ fn every_cap_still_writes_the_reply_it_already_paid_for() {
                     "choices": [{"finish_reason": "tool_calls", "message": {
                         "content": d, "tool_calls": [{"id": "c1", "function":
                             {"name": "search", "arguments": "{\"query\":\"q\"}"}}]}}],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001}
                 })
                 .to_string(),
             )
@@ -2743,19 +2823,18 @@ fn every_cap_still_writes_the_reply_it_already_paid_for() {
         "the step cap discarded a paid-for draft"
     );
 
-    // 3. The retry cap.
+    // 3. The retry cap. Decided from each member's own conversation: a counter shared by the
+    // panel would hand both drafts to whichever member asked twice first.
     let d = draft.clone();
-    let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (port, _) = serve(mock(move |_| {
-        let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if i < 2 {
+    let (port, _) = serve(mock(move |body: &str| {
+        if !answered(body) {
             (
                 200,
                 serde_json::json!({
                     "choices": [{"finish_reason": "tool_calls", "message": {
                         "content": d, "tool_calls": [{"id": "c1", "function":
                             {"name": "search", "arguments": "{\"query\":\"q\"}"}}]}}],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001}
                 })
                 .to_string(),
             )
@@ -2784,7 +2863,7 @@ fn every_cap_still_writes_the_reply_it_already_paid_for() {
                     "choices": [{"finish_reason": "tool_calls", "message": {
                         "content": d, "tool_calls": [{"id": "c1", "function":
                             {"name": "search", "arguments": "{\"query\":\"q\"}"}}]}}],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001}
                 })
                 .to_string(),
             )
@@ -2882,7 +2961,7 @@ fn a_member_the_clock_stopped_keeps_its_draft_and_is_reported_as_retryable() {
                 "choices": [{"finish_reason": "tool_calls", "message": {
                     "content": draft, "tool_calls": [{"id": "c1", "function":
                         {"name": "search", "arguments": "{\"query\":\"q\"}"}}]}}],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001}
             })
             .to_string(),
         )
@@ -3044,7 +3123,6 @@ fn the_gate_judges_the_text_that_will_be_published_not_the_raw_reply() {
     assert_eq!(m["members"][0]["chars"], 1, "one character is the reply");
 }
 
-#[cfg(unix)]
 #[test]
 fn the_manifest_names_a_transcript_only_when_one_exists() {
     let (port, _) = serve(mock(|_| reply(&prose())));
@@ -3114,7 +3192,7 @@ fn doctor_reports_the_cache_read_multiplier_a_rate_carries() {
             .stdout
     };
     let v: serde_json::Value = serde_json::from_slice(&doctor("json")).unwrap();
-    let multipliers: Vec<_> = v["default_panel"]
+    let multipliers: Vec<_> = v["panel"]
         .as_array()
         .unwrap()
         .iter()
@@ -3242,6 +3320,93 @@ fn a_credential_broken_up_by_a_control_character_is_still_redacted() {
     );
 }
 
+/// An ESC before an echoed key takes the key's first character with it, so the rest must be
+/// gone before that: in the reply, the kept draft, the traced query and the transcript.
+#[test]
+fn a_key_behind_an_escape_is_redacted_in_every_file_the_run_writes() {
+    let key = "sk-or-v1-mocktoken";
+    let (port, _) = serve(Arc::new(move |path: &str, body: &str| match path {
+        p if is_free_probe(p) => (200, r#"{"data":[]}"#.into()),
+        p if p.contains("/llm/context") => search_hit(),
+        // The reply, and a query the trace records.
+        _ if !answered(body) => (
+            200,
+            serde_json::json!({
+                "model": "test/model",
+                "choices": [{"finish_reason": "tool_calls", "message": {
+                    "content": format!("{} The key is \u{1b}{key} here.", prose()),
+                    "tool_calls": [{"id": "c1", "function": {"name": "search",
+                        "arguments": serde_json::json!({"query": format!("\u{1b}[1{key}")})
+                            .to_string()}}]}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50, "cost": 0.01}
+            })
+            .to_string(),
+        ),
+        // Longer than the reply, so it is the draft kept on disk.
+        _ => (
+            200,
+            serde_json::json!({
+                "model": "test/model",
+                "choices": [{"finish_reason": "stop", "message": {
+                    "reasoning": format!("thinking \u{1b}{key}. ").repeat(300)}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50, "cost": 0.01}
+            })
+            .to_string(),
+        ),
+    }));
+    let r = council(port, &["-m", "a/one", "--trace", "--progress", "false"]);
+    assert!(
+        r.read("00-a_one.md").contains("The key is"),
+        "{}",
+        r.stderr()
+    );
+    assert!(r.read("00-a_one.md.partial").contains("thinking"));
+    let files = [
+        "00-a_one.md",
+        "00-a_one.md.partial",
+        "trace.jsonl",
+        "00-a_one.transcript.json",
+        "manifest.json",
+    ];
+    let leaky: Vec<_> = files
+        .iter()
+        .filter(|f| r.read(f).contains(&key[1..]))
+        .collect();
+    assert!(
+        leaky.is_empty(),
+        "the key less its first character is in {leaky:?}"
+    );
+}
+
+/// The trace is redacted string by string before it is encoded, so a secret that reads like a
+/// field name cannot rename the field.
+#[test]
+fn a_secret_spelled_like_a_field_name_leaves_the_trace_records_intact() {
+    let (port, _) = serve(mock(|_| reply(&prose())));
+    let dir = TempDir::new().unwrap();
+    let out = bx("openrouter", port, dir.path())
+        .env("BRAVE_SEARCH_API_KEY", "max_tokens")
+        .args(["council", "SUBJECT", "--via", "openrouter", "--out"])
+        .arg(dir.path().join("run"))
+        .args(["-m", "a/one", "--trace", "--progress", "false"])
+        .bounded_output();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let trace = std::fs::read_to_string(dir.path().join("run/trace.jsonl")).unwrap();
+    let rounds: Vec<serde_json::Value> = trace
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("a trace record is JSON"))
+        .filter(|v: &serde_json::Value| v["kind"] == "round")
+        .collect();
+    assert!(!rounds.is_empty(), "{trace}");
+    for v in rounds {
+        assert!(v["body"]["max_tokens"].is_u64(), "{v}");
+    }
+}
+
 /// `--tools none` validates no Brave key, so a short leftover must not redact ordinary words.
 #[test]
 fn a_brave_key_too_short_to_send_is_not_a_redaction_needle() {
@@ -3284,7 +3449,7 @@ fn a_reply_that_reached_no_file_at_all_is_named_in_the_manifest_as_none() {
     std::fs::create_dir(run.join("00-a_one.md")).unwrap();
     std::fs::create_dir(run.join("00-a_one.md.partial")).unwrap();
 
-    let out = council_in(port, dir.path(), Some(&run), &["-m", "a/one"]);
+    let out = council_in(port, dir.path(), Some(&run), &[]);
     let m: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let one = &m["members"][0];
     assert_eq!(one["reason"], "write_failed", "{m}");
@@ -3432,7 +3597,7 @@ fn a_conversation_that_outgrows_its_budget_stops_instead_of_uploading_the_triang
                     "content": "x".repeat(4_000_000),
                     "tool_calls": [{"id": "c1", "function":
                         {"name": "search", "arguments": "{\"query\":\"q\"}"}}]}}],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001}
             })
             .to_string(),
         )
@@ -3507,7 +3672,17 @@ fn a_partial_panel_succeeds_and_still_names_what_it_lost() {
             reply(&prose())
         }
     }));
-    let r = council(port, &["-m", "a/one,b/two", "--progress", "false"]);
+    let r = council(
+        port,
+        &[
+            "-m",
+            "a/one,b/two",
+            "--min-quorum",
+            "1",
+            "--progress",
+            "false",
+        ],
+    );
     assert_eq!(
         r.code(),
         0,
@@ -3536,11 +3711,8 @@ fn a_partial_panel_succeeds_and_still_names_what_it_lost() {
 #[test]
 fn a_lost_openai_chain_is_replayed_once_and_counted_as_a_retry() {
     // Zero data retention sends every OpenAI request stateless, leaving no chain to lose.
-    let zdr_off = |home: &std::path::Path| {
-        let cfg_dir = home.join("brave-search");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-        std::fs::write(cfg_dir.join("council.json"), r#"{"zdr": false}"#).unwrap();
-    };
+    let zdr_off =
+        |home: &std::path::Path| priced(home, r#"{"zdr": false}"#, &["openai/a", "openai/b"]);
     let lost = || {
         (
             404,
@@ -3596,6 +3768,8 @@ fn a_lost_openai_chain_is_replayed_once_and_counted_as_a_retry() {
         .find(|x| x["retries"].as_u64() == Some(1))
         .unwrap_or_else(|| panic!("no member counted the replay: {m}"));
     assert_eq!(member["status"], "delivered", "{member}");
+    // The record states the run's setting, whatever the replay sent.
+    assert_eq!(member["retention"]["mechanism"], "store_true", "{member}");
 
     // Against a chain that is always lost, each member sends exactly `MAX_RETRIES + 1` times.
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3733,7 +3907,6 @@ fn brave_calls_are_charged_to_the_cap_and_an_unpriced_one_is_not_a_known_cost() 
 }
 
 /// `@<(git diff)` is a pipe, so neither refusing pipes nor a non-blocking read fixes the hang.
-#[cfg(unix)]
 #[test]
 fn a_subject_pipe_with_no_writer_ends_instead_of_hanging_and_a_slow_one_is_read_whole() {
     let dir = TempDir::new().unwrap();
@@ -3741,13 +3914,7 @@ fn a_subject_pipe_with_no_writer_ends_instead_of_hanging_and_a_slow_one_is_read_
 
     // 1. No writer, ever.
     let dead = dir.path().join("dead.fifo");
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&dead)
-            .status()
-            .unwrap()
-            .success()
-    );
+    mkfifo(&dead);
     let run_with = |subject: &str| {
         let mut child = bx("openrouter", port, dir.path())
             .args([
@@ -3814,25 +3981,6 @@ fn a_subject_pipe_with_no_writer_ends_instead_of_hanging_and_a_slow_one_is_read_
             .contains("SLOW-SUBJECT-CONTENT"),
         "a slow process substitution was cut short"
     );
-}
-
-/// `direct:x/y` and `x/y`: size and quorum are judged on the resolved panel.
-#[test]
-fn two_spellings_of_one_model_are_one_member() {
-    let (port, _) = serve(mock(|_| reply(&prose())));
-    // Three spellings, two models. Two spellings alone is `a_pre_flight_refusal_sends_nothing…`.
-    let r = council(
-        port,
-        &[
-            "-m",
-            "direct:anthropic/claude-opus-5.5,anthropic/claude-opus-5.5,b/two",
-            "--progress",
-            "false",
-        ],
-    );
-    let m = r.manifest();
-    assert_eq!(m["members"].as_array().unwrap().len(), 2, "{m}");
-    assert_eq!(m["quorum"]["total"], 2);
 }
 
 /// A debug build runs clap's `debug_assert!`s over the declaration.
@@ -3976,13 +4124,11 @@ fn set_key_honours_a_dry_run_and_never_asks_for_a_key_it_would_discard() {
 fn an_environment_key_outranks_the_file_key() {
     let (port, _) = serve(mock(|_| anthropic_reply(&prose())));
     let dir = TempDir::new().unwrap();
-    let cfg_dir = dir.path().join("brave-search");
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    std::fs::write(
-        cfg_dir.join("council.json"),
+    priced(
+        dir.path(),
         r#"{"anthropic_api_key": "sk-or-v1-wrongslot"}"#,
-    )
-    .unwrap();
+        &["a/one"],
+    );
     let out = bx("anthropic", port, dir.path())
         .args(["council", "SUBJECT", "--via", "anthropic", "-m", "a/one"])
         .args(["--tools", "none", "--dry-run"])
@@ -4017,7 +4163,6 @@ fn set_key_dry_run_answers_json_on_stdout_unless_text_is_asked_for() {
 }
 
 /// `0600` in a `0700` directory, with no temp left behind.
-#[cfg(unix)]
 #[test]
 fn set_key_stores_a_credential_privately_and_keeps_the_other_slots() {
     use std::io::Write as _;
@@ -4148,7 +4293,7 @@ fn a_retry_after_longer_than_the_time_left_ends_the_member_now_rather_than_sleep
     );
     let err = m["members"][0]["error"].as_str().unwrap();
     assert!(
-        err.contains("budget left"),
+        err.contains("asked to wait 18446744073709551615s") && err.contains("--max-seconds left"),
         "the reason must name the trade: {err}"
     );
     assert_eq!(*hits.lock().unwrap(), 2, "one attempt per member");
@@ -4156,7 +4301,6 @@ fn a_retry_after_longer_than_the_time_left_ends_the_member_now_rather_than_sleep
 }
 
 /// Chmodding a found root would chmod whatever a planted symlink points at.
-#[cfg(unix)]
 #[test]
 fn a_state_root_that_already_exists_keeps_its_own_permissions() {
     use std::os::unix::fs::PermissionsExt;
@@ -4188,7 +4332,6 @@ fn a_state_root_that_already_exists_keeps_its_own_permissions() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn a_dry_run_refuses_a_state_root_the_real_run_cannot_create() {
     let (port, seen) = serve(mock(|_| reply(&prose())));
@@ -4198,12 +4341,17 @@ fn a_dry_run_refuses_a_state_root_the_real_run_cannot_create() {
         let out = council_in(port, dir.path(), None, extra);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{extra:?}: {err}");
+        let root = bx_root(dir.path()).join("bx");
+        assert!(
+            err.contains(&root.display().to_string()),
+            "{extra:?} was refused for another reason: {err}"
+        );
     }
     assert!(seen.lock().unwrap().iter().all(|b| b.is_empty()));
 }
 
-/// `println!` panics on a closed pipe, and `panic = "abort"` then loses the exit code.
-#[cfg(unix)]
+/// `println!` and `eprintln!` panic on a closed pipe. With stderr closed the panic message is
+/// lost, so the exit code is compared with an undisturbed run's.
 #[test]
 fn every_line_this_command_prints_survives_a_reader_that_hangs_up() {
     use std::process::Stdio;
@@ -4216,7 +4364,7 @@ fn every_line_this_command_prints_survives_a_reader_that_hangs_up() {
         std::fs::write(tasks.join(format!("t{i}.md")), "body {doc}").unwrap();
     }
 
-    let cases: [(&str, Vec<&str>); 4] = [
+    let cases: [(&str, Vec<&str>); 5] = [
         ("doctor", vec!["council", "doctor"]),
         ("tasks", vec!["council", "tasks"]),
         (
@@ -4244,8 +4392,28 @@ fn every_line_this_command_prints_survives_a_reader_that_hangs_up() {
                 "false",
             ],
         ),
+        // Progress lines: the case sure to write to stderr during the run.
+        (
+            "run with progress",
+            vec![
+                "council",
+                "SUBJECT",
+                "--via",
+                "openrouter",
+                "-m",
+                "a/one,b/two",
+                "--progress",
+                "true",
+            ],
+        ),
     ];
     for (name, args) in cases {
+        let want = bx("openrouter", port, dir.path())
+            .args(&args)
+            .bounded_output()
+            .status
+            .code();
+        assert!(matches!(want, Some(0 | 2)), "{name}: {want:?}");
         for close in ["stdout", "stderr"] {
             let mut c = bx("openrouter", port, dir.path());
             c.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -4256,15 +4424,11 @@ fn every_line_this_command_prints_survives_a_reader_that_hangs_up() {
                 drop(child.stderr.take());
             }
             let out = finish(child);
-            // Any code, not a signal: `doctor` reports config health in its exit status.
-            assert!(
-                out.status.code().is_some(),
-                "{name} with {close} closed died without an exit code: {}",
+            assert_eq!(
+                out.status.code(),
+                want,
+                "{name} with {close} closed changed its exit code: {}",
                 String::from_utf8_lossy(&out.stderr)
-            );
-            assert!(
-                !String::from_utf8_lossy(&out.stderr).contains("panic"),
-                "{name} with {close} closed panicked"
             );
         }
     }
@@ -4438,6 +4602,306 @@ fn a_provider_redirect_is_not_followed_so_the_key_never_reaches_its_location() {
     );
 }
 
+/// Covers the pre-flight GETs, the provider POST and the search POST, for each spelling of a
+/// loopback base URL, with `NO_PROXY` unset or naming only `localhost`.
+#[test]
+fn a_loopback_base_url_is_dialled_directly_whatever_proxy_the_environment_names() {
+    use std::net::{IpAddr, Ipv6Addr, ToSocketAddrs};
+    // `localhost` is rewritten to its first address, so the mock listens there.
+    let localhost = ("localhost", 0).to_socket_addrs().unwrap().next().unwrap();
+    for (host, ip, var, no_proxy) in [
+        ("127.0.0.1", IpAddr::from([127, 0, 0, 1]), "ALL_PROXY", None),
+        (
+            "localhost",
+            localhost.ip(),
+            "HTTPS_PROXY",
+            Some("localhost"),
+        ),
+        ("[::1]", Ipv6Addr::LOCALHOST.into(), "http_proxy", None),
+    ] {
+        let Some(listener) = bind_at(ip) else {
+            eprintln!("skipped {host}: {ip} cannot be bound here");
+            continue;
+        };
+        let (port, _, heads) = serve_on(
+            listener,
+            mock(|body| {
+                if answered(body) {
+                    reply(&prose())
+                } else {
+                    tool_call("q")
+                }
+            }),
+        );
+        let (proxy, seen) = common::recording_proxy();
+        let base = format!("http://{host}:{port}");
+        let dir = TempDir::new().unwrap();
+        let mut c = bx("openrouter", port, dir.path());
+        c.env("BX_COUNCIL_OPENROUTER_BASE_URL", &base)
+            .env("BRAVE_SEARCH_BASE_URL", &base)
+            .env_remove("NO_PROXY")
+            .env(var, &proxy)
+            .args(["council", "SUBJECT", "--via", "openrouter", "-m", "a/one"])
+            .args(["--min-quorum", "1", "--progress", "false", "--out"])
+            .arg(dir.path().join("run"));
+        if let Some(v) = no_proxy {
+            c.env("NO_PROXY", v);
+        }
+        let out = c.bounded_output();
+
+        let seen = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+        assert!(seen.is_empty(), "{host}: the proxy was sent:\n{seen}");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{host}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let heads = heads.lock().unwrap().concat();
+        for request in [
+            "GET /api/v1/key ",
+            "GET /api/v1/models",
+            "POST /api/v1/chat/completions ",
+            "POST /res/v1/llm/context ",
+        ] {
+            assert!(heads.contains(request), "{host}: no {request}in\n{heads}");
+        }
+    }
+}
+
+/// A run is refused when a request of its own would use the environment's SOCKS proxy: a
+/// provider or a searched Brave on an `https://` base URL, or OpenRouter's, whose public model
+/// list a direct OpenAI member's check reads (a direct Anthropic member's does not). Loopback
+/// base URLs, and a Brave base URL the run never searches, are not judged. Refused before any
+/// request, in the run's format. `socks5h` only: ureq dials nothing for it, so a missing refusal
+/// reaches no network.
+#[test]
+fn a_run_refuses_a_socks_proxy_only_when_one_of_its_requests_would_use_it() {
+    const BRAVE: &str = "https://api.search.brave.com";
+    const OR: &str = "openrouter";
+    for (via, provider, brave, tools, format, refused) in [
+        (OR, None, None, "auto", "json", false),
+        (OR, None, Some(BRAVE), "auto", "json", true),
+        (OR, None, Some(BRAVE), "auto", "text", true),
+        (OR, None, Some(BRAVE), "none", "json", false),
+        (
+            OR,
+            Some("https://openrouter.ai"),
+            None,
+            "none",
+            "json",
+            true,
+        ),
+        (
+            "openai",
+            Some("https://openrouter.ai"),
+            None,
+            "none",
+            "json",
+            true,
+        ),
+        (
+            "openai",
+            Some("http://127.0.0.1:1"),
+            None,
+            "none",
+            "json",
+            false,
+        ),
+        (
+            "anthropic",
+            Some("https://openrouter.ai"),
+            None,
+            "none",
+            "json",
+            false,
+        ),
+    ] {
+        let case = format!("{via} {provider:?} {brave:?} --tools {tools} --format {format}");
+        let (port, _, heads) = serve_with_heads(mock(|body| {
+            if answered(body) {
+                reply(&prose())
+            } else {
+                tool_call("q")
+            }
+        }));
+        let dir = TempDir::new().unwrap();
+        priced(dir.path(), "{}", &["a/one"]);
+        let mut c = bx(via, port, dir.path());
+        c.env_remove("NO_PROXY")
+            .env("HTTPS_PROXY", "socks5h://user:hunter2@127.0.0.1:1")
+            .args(["council", "SUBJECT", "--via", via, "-m", "a/one"])
+            .args(["--min-quorum", "1", "--progress", "false"])
+            .args(["--tools", tools, "--format", format, "--out"])
+            .arg(dir.path().join("run"));
+        // The mock replies as OpenRouter does, so a direct member stops at the plan.
+        if via != OR {
+            c.arg("--dry-run");
+        }
+        if let Some(base) = provider {
+            c.env("BX_COUNCIL_OPENROUTER_BASE_URL", base);
+        }
+        if let Some(base) = brave {
+            c.env("BRAVE_SEARCH_BASE_URL", base);
+        }
+        let out = c.bounded_output();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(!format!("{stdout}{stderr}").contains("hunter2"), "{case}");
+        if !refused {
+            assert_eq!(out.status.code(), Some(0), "{case}: {stderr}");
+            continue;
+        }
+        const SAID: &str = "HTTPS_PROXY names a SOCKS proxy, and SOCKS proxies are not supported";
+        assert_eq!(out.status.code(), Some(2), "{case}: {stderr}");
+        assert!(stderr.contains(SAID), "{case}: {stderr}");
+        assert!(
+            heads.lock().unwrap().is_empty(),
+            "{case}: a request was made"
+        );
+        if format == "text" {
+            assert!(stdout.is_empty(), "{case}: {stdout}");
+        } else {
+            let body: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(body["error"]["exit"], 2, "{case}");
+            assert!(body["error"]["message"].as_str().unwrap().contains(SAID));
+        }
+    }
+}
+
+/// A search carries the Brave key in a header no client strips on a redirect, so a 302 from the
+/// search endpoint is a failed search and its `Location` is never dialled.
+#[test]
+fn a_search_redirect_is_not_followed_so_the_brave_key_never_reaches_its_location() {
+    let thief = TcpListener::bind("127.0.0.1:0").unwrap();
+    let thief_port = thief.local_addr().unwrap().port();
+    thief.set_nonblocking(true).unwrap();
+    let brave = bind();
+    let brave_port = brave.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut sock in brave.incoming().flatten() {
+            let _ = read_request(&mut sock);
+            let _ = sock.write_all(
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{thief_port}/x\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    let (port, seen) = serve(mock(|body| {
+        if answered(body) {
+            reply(&prose())
+        } else {
+            tool_call("q")
+        }
+    }));
+    let dir = TempDir::new().unwrap();
+    let out = bx("openrouter", port, dir.path())
+        .env(
+            "BRAVE_SEARCH_BASE_URL",
+            format!("http://127.0.0.1:{brave_port}"),
+        )
+        .args(["council", "SUBJECT", "--via", "openrouter", "-m", "a/one"])
+        .args(["--min-quorum", "1", "--progress", "false", "--out"])
+        .arg(dir.path().join("run"))
+        .bounded_output();
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        thief.accept().is_err(),
+        "the search followed the redirect to its Location"
+    );
+    // The 302 itself reached the member, so the search was sent.
+    let bodies = seen.lock().unwrap().concat();
+    assert!(bodies.contains("search error HTTP 302"));
+}
+
+/// The sandbox setup for a whole run: nothing listens on either base URL here, and the pre-flight
+/// GETs, the provider POST and the search POST all arrive through `BX_LOOPBACK_PROXY`.
+#[test]
+fn a_named_loopback_proxy_carries_every_request_of_a_run() {
+    let (port, _, heads) = serve_with_heads(mock(|body| {
+        if answered(body) {
+            reply(&prose())
+        } else {
+            tool_call("q")
+        }
+    }));
+    let (proxy, asked) = common::tunnel_proxy(port);
+    let dir = TempDir::new().unwrap();
+    let out = bx("openrouter", 1, dir.path())
+        .env("BX_LOOPBACK_PROXY", proxy)
+        .args(["council", "SUBJECT", "--via", "openrouter", "-m", "a/one"])
+        .args(["--min-quorum", "1", "--progress", "false", "--out"])
+        .arg(dir.path().join("run"))
+        .bounded_output();
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let heads = heads.lock().unwrap().concat();
+    for request in [
+        "GET /api/v1/key ",
+        "GET /api/v1/models",
+        "POST /api/v1/chat/completions ",
+        "POST /res/v1/llm/context ",
+    ] {
+        assert!(heads.contains(request), "no {request}in\n{heads}");
+    }
+    let asked = asked.lock().unwrap();
+    assert!(
+        asked.iter().all(|l| l == "CONNECT 127.0.0.1:1 HTTP/1.1"),
+        "{asked:?}"
+    );
+}
+
+/// The dry run and `doctor` name the proxy when one is set, in both formats, and say nothing of
+/// one otherwise.
+#[test]
+fn a_named_loopback_proxy_is_reported_by_the_dry_run_and_by_doctor() {
+    let dir = TempDir::new().unwrap();
+    let say = |proxy: Option<&str>, args: &[&str], format: &str| {
+        let mut c = bx("openrouter", 1, dir.path());
+        c.args(args).args(["--format", format]);
+        if let Some(p) = proxy {
+            c.env("BX_LOOPBACK_PROXY", p);
+        }
+        String::from_utf8_lossy(&c.bounded_output().stdout).into_owned()
+    };
+    let dry = ["council", "SUBJECT", "-m", "a/one", "--dry-run"];
+    let dry = [&dry[..], &["--via", "openrouter"]].concat();
+    for (args, key) in [(&dry[..], "egress"), (&["council", "doctor"][..], "")] {
+        let json = |proxy: Option<&str>| -> serde_json::Value {
+            let v: serde_json::Value = serde_json::from_str(&say(proxy, args, "json")).unwrap();
+            if key.is_empty() { v } else { v[key].clone() }
+        };
+        assert_eq!(
+            json(Some("http://localhost:1"))["loopback_proxy"]
+                .as_str()
+                .map(|p| p.replace("[::1]", "127.0.0.1")),
+            Some("http://127.0.0.1:1/".into()),
+            "{args:?}"
+        );
+        assert!(json(None)["loopback_proxy"].is_null(), "{args:?}");
+        let line = "every http:// base URL goes through http://127.0.0.1:1/ (BX_LOOPBACK_PROXY)";
+        let text = say(Some("http://127.0.0.1:1"), args, "text");
+        assert!(text.contains(line), "{args:?}: {text}");
+        assert!(!say(None, args, "text").contains("BX_LOOPBACK_PROXY"));
+    }
+}
+
 /// The unit test pins `clamp_prompt`; this pins that both charge points apply it.
 #[test]
 fn an_absurd_prompt_count_cannot_become_the_published_cost() {
@@ -4506,18 +4970,11 @@ fn an_absurd_prompt_count_cannot_become_the_published_cost() {
 }
 
 /// A connected but silent writer reads EAGAIN forever, never EOF.
-#[cfg(unix)]
 #[test]
 fn a_subject_pipe_whose_writer_stays_silent_ends_instead_of_hanging() {
     let dir = TempDir::new().unwrap();
     let fifo = dir.path().join("silent.fifo");
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
+    mkfifo(&fifo);
     // Both ends before the spawn: with no writer the read is EOF at once, and the write end
     // alone blocks until a reader exists.
     let _reader = {
@@ -4558,10 +5015,9 @@ fn a_subject_pipe_whose_writer_stays_silent_ends_instead_of_hanging() {
     let out = finish(child);
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{err}");
-    assert!(err.contains("writing to it"), "{err}");
+    assert!(err.contains("did not end in time"), "{err}");
 }
 
-#[cfg(unix)]
 #[test]
 fn a_task_max_seconds_bounds_the_subject_read() {
     let dir = TempDir::new().unwrap();
@@ -4573,13 +5029,7 @@ fn a_task_max_seconds_bounds_the_subject_read() {
     )
     .unwrap();
     let fifo = dir.path().join("silent.fifo");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
+    mkfifo(&fifo);
     let _reader = {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
@@ -4608,7 +5058,9 @@ fn a_task_max_seconds_bounds_the_subject_read() {
             "--dry-run",
         ])
         .bounded_output();
-    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("did not end in time"), "{err}");
     // The default wait is 30s; the task's own clock is one.
     assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
 }
@@ -4714,11 +5166,11 @@ fn the_subject_fingerprint_is_the_same_in_the_announcement_the_listing_and_the_m
         assert_eq!(run.status.code(), Some(0), "{err}");
         let line = err
             .lines()
-            .find(|l| l.contains("council: ") && l.contains("subject "))
+            .find(|l| l.contains("council: ") && l.contains("prompt "))
             .unwrap_or_else(|| panic!("{err}"))
             .to_string();
         let announced = line
-            .split("subject ")
+            .split("prompt ")
             .nth(1)
             .and_then(|s| s.split(' ').next())
             .unwrap()
@@ -4771,7 +5223,7 @@ fn two_runs_in_the_same_second_are_still_listed_in_the_order_they_started() {
         assert_eq!(run.status.code(), Some(0), "{err}");
         shas.push(
             err.lines()
-                .find_map(|l| l.split("subject ").nth(1))
+                .find_map(|l| l.split("prompt ").nth(1))
                 .and_then(|s| s.split(' ').next())
                 .unwrap_or_else(|| panic!("{err}"))
                 .to_string(),
@@ -4897,10 +5349,10 @@ fn council_refuses_the_global_flags_it_cannot_honour() {
 #[test]
 fn every_sub_command_word_is_free_and_never_becomes_a_paid_panel() {
     let dir = TempDir::new().unwrap();
-    // No mock and no Brave key: a sub-command needs neither. `doctor` and `models` report
-    // config health in their exit code, so 2 is allowed for them.
-    for word in ["ls", "tasks", "models", "doctor"] {
-        let judges_config = matches!(word, "models" | "doctor");
+    // No mock and no Brave key: a sub-command needs neither. `doctor` reports config health
+    // in its exit code, so 2 is allowed for it.
+    for word in ["ls", "tasks", "doctor"] {
+        let judges_config = word == "doctor";
         let out = bx_in(dir.path())
             .args(["council", word])
             .env("OPENROUTER_API_KEY", "sk-or-v1-mocktoken")
@@ -4952,7 +5404,7 @@ fn set_key_walks_every_provider_and_a_bad_one_does_not_lose_the_good_ones() {
         finish(c)
     };
     assert_eq!(
-        one("openrouter", "sk-or-v1-realkeyrealkeyrealkey")
+        one("openrouter", "sk-or-v1-fakekeyfakekeyfakekey")
             .status
             .code(),
         Some(0)
@@ -4961,7 +5413,7 @@ fn set_key_walks_every_provider_and_a_bad_one_does_not_lose_the_good_ones() {
     let wrong = one("openai", "sk-ant-wrongslot-aaaaaaaaaaaa");
     assert_eq!(wrong.status.code(), Some(2));
     let saved = std::fs::read_to_string(dir.path().join("brave-search/council.json")).unwrap();
-    assert!(saved.contains("sk-or-v1-realkeyrealkeyrealkey"), "{saved}");
+    assert!(saved.contains("sk-or-v1-fakekeyfakekeyfakekey"), "{saved}");
     assert!(!saved.contains("openai_api_key"), "{saved}");
 
     // `doctor` names the repair while any provider is unset.
@@ -5009,7 +5461,7 @@ fn set_key_keeps_a_config_edit_made_while_it_was_prompting() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"sk-or-v1-realkeyrealkeyrealkey\n")
+        .write_all(b"sk-or-v1-fakekeyfakekeyfakekey\n")
         .unwrap();
     let out = finish(child);
     let err = String::from_utf8_lossy(&reader.join().unwrap()).into_owned();
@@ -5018,7 +5470,7 @@ fn set_key_keeps_a_config_edit_made_while_it_was_prompting() {
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(
         saved["openrouter_api_key"],
-        "sk-or-v1-realkeyrealkeyrealkey"
+        "sk-or-v1-fakekeyfakekeyfakekey"
     );
     assert_eq!(
         saved["aliases"]["mine"], "a/one",
@@ -5055,12 +5507,11 @@ fn set_key_says_when_an_exported_env_var_overrides_the_saved_key() {
 
 /// Here the read error is a non-UTF-8 paste. Typed before the prompt, as a fast paste lands:
 /// hiding must not discard it, and the read error still restores echo.
-#[cfg(unix)]
 #[test]
 fn a_read_error_after_one_accepted_key_still_saves_that_key() {
     let dir = TempDir::new().unwrap();
     let mut pty = common::Pty::new();
-    pty.type_in(b"sk-or-v1-realkeyrealkeyrealkey\n\xff\xfe\n");
+    pty.type_in(b"sk-or-v1-fakekeyfakekeyfakekey\n\xff\xfe\n");
     let child = bx_in(dir.path())
         .args(["council", "set-key"])
         .stdin(pty.stdin())
@@ -5072,12 +5523,11 @@ fn a_read_error_after_one_accepted_key_still_saves_that_key() {
     assert!(err.contains("not read"), "{err}");
     let saved =
         std::fs::read_to_string(bx_root(dir.path()).join("brave-search/council.json")).unwrap();
-    assert!(saved.contains("sk-or-v1-realkeyrealkeyrealkey"), "{saved}");
+    assert!(saved.contains("sk-or-v1-fakekeyfakekeyfakekey"), "{saved}");
     assert!(pty.echo(), "echo left off");
 }
 
 /// The walk hides every prompt and echoes no key, then restores echo.
-#[cfg(unix)]
 #[test]
 fn a_pasted_key_is_hidden_then_echo_is_restored() {
     let dir = TempDir::new().unwrap();
@@ -5089,7 +5539,7 @@ fn a_pasted_key_is_hidden_then_echo_is_restored() {
         .unwrap();
     pty.wait_echo(false);
     // One key, then a blank for each later prompt.
-    pty.type_in(b"sk-or-v1-realkeyrealkeyrealkey\n\n\n");
+    pty.type_in(b"sk-or-v1-fakekeyfakekeyfakekey\n\n\n");
     let out = finish(child);
     assert!(
         out.status.success(),
@@ -5099,7 +5549,7 @@ fn a_pasted_key_is_hidden_then_echo_is_restored() {
     assert!(pty.echo(), "echo left off");
     let echoed = pty.echoed();
     assert!(
-        !String::from_utf8_lossy(&echoed).contains("realkey"),
+        !String::from_utf8_lossy(&echoed).contains("fakekey"),
         "a key was echoed: {echoed:?}"
     );
 }
@@ -5123,6 +5573,35 @@ fn a_panel_out_of_credit_says_so_in_the_exit_code() {
     );
     for x in m["members"].as_array().unwrap() {
         assert_eq!(x["action"], "none", "{x}");
+    }
+}
+
+/// End to end, through the retries. Covers: a spent budget's 403 is out of credit; the in-flight
+/// 402 is retried, then ends as a rate limit the hint offers to re-run.
+#[test]
+fn an_openrouter_limit_exits_by_what_it_is_whatever_status_carries_it() {
+    for (status, source, exit, action, retried) in [
+        (403, "openrouter_guardrail_budget", 8, "none", false),
+        (402, "openrouter_in_flight_budget", 4, "retry", true),
+    ] {
+        let (port, bodies) = serve(mock(move |_| {
+            let body = serde_json::json!({"error": {"code": status, "message": "limit",
+                "metadata": {"limit_source": source}}});
+            (status, body.to_string())
+        }));
+        let r = council(port, &["-m", "a/one", "--progress", "false"]);
+        assert_eq!(r.code(), exit, "{source}: {}", r.stderr());
+        let m = r.manifest();
+        assert_eq!(m["members"][0]["action"], action, "{source}: {m}");
+        let hint = m["hint"].as_str().unwrap();
+        assert_eq!(hint.contains("Retry the rest"), retried, "{source}: {hint}");
+        let sends = bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| b.contains("SUBJECT"))
+            .count();
+        assert_eq!(sends, if retried { 4 } else { 1 }, "{source}");
     }
 }
 
@@ -5425,7 +5904,9 @@ fn an_out_dir_that_sanitizing_would_alter_is_refused_before_anything_is_sent() {
     let dir = TempDir::new().unwrap();
     let real = dir.path().join("a\u{200b}b");
     let out = council_in(port, dir.path(), Some(&real), &[]);
-    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("pass a plain path"), "{err}");
     assert!(!real.exists());
     assert!(
         seen.lock().unwrap().iter().all(|b| b.is_empty()),
@@ -5481,7 +5962,11 @@ fn useful_tasks_and_prune_scrub_what_they_publish_before_they_serialise_it() {
         assert!(stdout.contains("/s/"), "{args:?}: {stdout}");
         assert!(!stdout.contains("\\u001b"), "{args:?}: {stdout}");
     }
-    std::fs::set_permissions(stuck.join("locked"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Where modes do not bind, the prune succeeded: `stuck` is gone and its leg proves nothing.
+    if modes_bind() {
+        std::fs::set_permissions(stuck.join("locked"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
     let ls: serde_json::Value = serde_json::from_str(&bx(&["ls"])).unwrap();
     let listed = ls["runs"].as_array().unwrap();
     assert!(listed.iter().any(|r| r["useful"] == true), "{ls}");
@@ -5637,7 +6122,7 @@ fn doctor_names_an_overridden_endpoint_and_only_that_one() {
         text.contains("openrouter → http://127.0.0.1:8080 (BX_COUNCIL_OPENROUTER_BASE_URL)"),
         "{text}"
     );
-    assert_eq!(text.matches("endpoint ").count(), 1, "{text}");
+    assert_eq!(text.matches("base URL ").count(), 1, "{text}");
 
     // Blank is unset, as a run reads it.
     let blank = doctor_with(
@@ -5718,7 +6203,7 @@ fn doctor_judges_the_panel_a_default_task_pins() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
         panic!("{e}: {}", String::from_utf8_lossy(&out.stderr));
     });
-    let models: Vec<&str> = v["default_panel"]
+    let models: Vec<&str> = v["panel"]
         .as_array()
         .unwrap()
         .iter()
@@ -5727,34 +6212,13 @@ fn doctor_judges_the_panel_a_default_task_pins() {
     assert_eq!(models, ["a/one", "b/two"], "{v}");
 }
 
-/// Normalised, not refused: `-0.0` and `0` are one cap.
-#[test]
-fn a_cap_of_negative_zero_prints_as_a_cap_of_zero() {
-    let dir = TempDir::new().unwrap();
-    let out = bx("openrouter", 1, dir.path())
-        .args(["council", "SUBJECT", "--via", "openrouter"])
-        .args(["-m", "a/one,b/two", "--dry-run", "--format", "text"])
-        .arg("--max-usd=-0.0")
-        .bounded_output();
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    // The cap as typed, not rounded to `$0.00`.
-    assert!(text.contains("--max-usd $0,"), "{text}");
-    assert!(!text.contains("$-0"), "{text}");
-}
-
 #[test]
 fn a_second_run_into_one_out_directory_is_refused_rather_than_overwriting_the_first() {
     let (port, _) = serve(mock(|_| reply(&prose())));
     let dir = TempDir::new().unwrap();
     let run = dir.path().join("run");
 
-    let first = council_in(port, dir.path(), Some(&run), &["-m", "a/one,b/two,c/three"]);
+    let first = council_in(port, dir.path(), Some(&run), &["-m", "c/three"]);
     assert_eq!(
         first.status.code(),
         Some(0),
@@ -5882,9 +6346,7 @@ fn a_lost_chain_on_the_last_attempt_does_not_buy_an_extra_billed_send() {
 
     let dir = TempDir::new().unwrap();
     // Zero data retention sends every OpenAI request stateless, leaving no chain to lose.
-    let cfg_dir = dir.path().join("brave-search");
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    std::fs::write(cfg_dir.join("council.json"), r#"{"zdr": false}"#).unwrap();
+    priced(dir.path(), r#"{"zdr": false}"#, &["a/one", "b/two"]);
     bx("openai", port, dir.path())
         .args(["council", "SUBJECT", "--via", "openai", "-m", "a/one,b/two"])
         .args(["--tools", "none", "--progress", "false", "--out"])
@@ -5903,20 +6365,24 @@ fn a_lost_chain_on_the_last_attempt_does_not_buy_an_extra_billed_send() {
 
 #[test]
 fn a_member_sleeping_out_a_retry_rechecks_the_cap_before_it_re_sends() {
-    let (port, _) = serve(mock(|body: &str| {
+    let sleeping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (port, _) = serve(mock(move |body: &str| {
         let model = serde_json::from_str::<serde_json::Value>(body)
             .ok()
             .and_then(|v| v["model"].as_str().map(str::to_string))
             .unwrap_or_default();
         // The sleeper: a retryable failure that bills nothing, then a backoff.
         if model == "claude-opus-5-5" {
+            sleeping.store(true, std::sync::atomic::Ordering::SeqCst);
             return (
                 500,
                 r#"{"type":"error","error":{"type":"api_error","message":"boom"}}"#.to_string(),
             );
         }
-        // The spender, after the sleeper's cap check: $10 against a $0.01 cap.
-        thread::sleep(std::time::Duration::from_millis(150));
+        // The spender, once the sleeper is past its cap check: $10 against a $0.01 cap.
+        wait_until("the sleeper sent its round", || {
+            sleeping.load(std::sync::atomic::Ordering::SeqCst)
+        });
         (
             200,
             serde_json::json!({
@@ -6094,6 +6560,8 @@ fn a_direct_wire_is_asked_about_the_bare_id_it_will_actually_be_sent() {
     let (port, _) = serve(Arc::new(|path: &str, _: &str| {
         if path.contains("/api/v1/key") {
             (200, r#"{"data":{"limit":10,"limit_remaining":9}}"#.into())
+        } else if path.contains("/v1/models/") {
+            (404, "{}".into())
         } else if path.contains("/v1/models") {
             // Bare ids, the way every direct API lists them.
             (200, r#"{"data":[{"id":"claude-good"}]}"#.into())
@@ -6102,6 +6570,11 @@ fn a_direct_wire_is_asked_about_the_bare_id_it_will_actually_be_sent() {
         }
     }));
     let dir = TempDir::new().unwrap();
+    priced(
+        dir.path(),
+        "{}",
+        &["anthropic/claude-good", "anthropic/claude-bad"],
+    );
     let out = bx("anthropic", port, dir.path())
         .args(["council", "SUBJECT", "--via", "anthropic"])
         .args(["-m", "anthropic/claude-good,anthropic/claude-bad"])
@@ -6129,6 +6602,7 @@ fn the_anthropic_roster_is_requested_at_the_maximum_page_size_and_never_filtered
         (200, r#"{"data":[{"id":"one"}]}"#.into())
     }));
     let dir = TempDir::new().unwrap();
+    priced(dir.path(), "{}", &["a/one"]);
     let out = bx("anthropic", port, dir.path())
         .args(["council", "SUBJECT", "--via", "anthropic", "-m", "a/one"])
         .args(["--tools", "none", "--dry-run"])
@@ -6155,6 +6629,11 @@ fn an_anthropic_alias_absent_from_the_list_is_accepted_when_the_model_lookup_res
         _ => anthropic_reply(&prose()),
     }));
     let dir = TempDir::new().unwrap();
+    priced(
+        dir.path(),
+        "{}",
+        &["anthropic/claude-sonnet-4.5", "anthropic/claude-nope"],
+    );
     let out = bx("anthropic", port, dir.path())
         .args([
             "council",
@@ -6179,18 +6658,28 @@ fn an_anthropic_alias_absent_from_the_list_is_accepted_when_the_model_lookup_res
     );
 }
 
-/// Only a 404 says a model is not served; any other failed lookup fails open, as the list does.
+/// Only a 404 says a model is not served; any other failed lookup fails open, as the list does:
+/// a 503, and a 200 whose body is not JSON or names no model.
 #[test]
 fn a_failed_alias_lookup_fails_open_unless_it_answers_404_or_401() {
     let (port, _) = serve(Arc::new(|path: &str, _: &str| match path {
         "/v1/models/claude-down" => (503, "{}".into()),
+        "/v1/models/claude-garbled" => (200, "<html>".into()),
+        "/v1/models/claude-blank" => (200, "{}".into()),
         "/v1/models/claude-locked" => (401, "{}".into()),
         p if p.starts_with("/v1/models/") => (404, "{}".into()),
         p if p.starts_with("/v1/models") => (200, r#"{"data":[{"id":"claude-other"}]}"#.into()),
         _ => anthropic_reply(&prose()),
     }));
-    for (model, code) in [("claude-down", 0), ("claude-nope", 2), ("claude-locked", 3)] {
+    for (model, code, why) in [
+        ("claude-down", 0, ""),
+        ("claude-garbled", 0, ""),
+        ("claude-blank", 0, ""),
+        ("claude-nope", 2, "does not serve `claude-nope`"),
+        ("claude-locked", 3, "rejected the API key (401)"),
+    ] {
         let dir = TempDir::new().unwrap();
+        priced(dir.path(), "{}", &[&format!("anthropic/{model}")]);
         let out = bx("anthropic", port, dir.path())
             .args([
                 "council",
@@ -6204,6 +6693,7 @@ fn a_failed_alias_lookup_fails_open_unless_it_answers_404_or_401() {
             .bounded_output();
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(code), "{model}: {err}");
+        assert!(err.contains(why), "{model} was refused as: {err}");
     }
 }
 
@@ -6318,7 +6808,7 @@ fn a_cached_roster_never_refuses_a_model_the_provider_has_since_added() {
         port,
         home.path(),
         Some(&home.path().join("b")),
-        &["-m", "a/one,c/three"],
+        &["-m", "c/three"],
     );
     assert_eq!(
         second.status.code(),
@@ -6458,7 +6948,7 @@ fn a_provider_ceiling_below_ours_lowers_the_escalation_target_rather_than_refusi
     let refused = council_in(tiny, dir.path(), None, &["--dry-run"]);
     assert_eq!(refused.status.code(), Some(2));
     let err = String::from_utf8_lossy(&refused.stderr);
-    assert!(err.contains("caps `a/one` at 100 output tokens"), "{err}");
+    assert!(err.contains("limits `a/one` to 100 output tokens"), "{err}");
 }
 
 /// OpenAI's own list is ids only.
@@ -6482,6 +6972,11 @@ fn direct_openai_is_judged_against_the_public_openrouter_entry_for_its_model() {
     }));
     let run = |model: &str, effort: &str| {
         let dir = TempDir::new().unwrap();
+        priced(
+            dir.path(),
+            "{}",
+            &["openai/gpt-6-astra", "openai/gpt-5.5-pro"],
+        );
         let out = bx("openai", port, dir.path())
             .env(
                 "BX_COUNCIL_OPENROUTER_BASE_URL",
@@ -6525,6 +7020,11 @@ fn an_openai_roster_read_while_openrouter_is_down_is_not_cached() {
     }));
     let (down, _) = serve(Arc::new(|_: &str, _: &str| (503, "{}".into())));
     let home = TempDir::new().unwrap();
+    priced(
+        home.path(),
+        "{}",
+        &["openai/gpt-6-astra", "openai/gpt-5.5-pro"],
+    );
     let run = |openrouter: u16| {
         bx("openai", port, home.path())
             .env(
@@ -6558,6 +7058,11 @@ fn an_openai_model_found_only_by_lookup_is_judged_on_its_public_entry() {
         _ => reply(&prose()),
     }));
     let dir = TempDir::new().unwrap();
+    priced(
+        dir.path(),
+        "{}",
+        &["openai/gpt-6-astra", "openai/gpt-5.5-pro"],
+    );
     let out = bx("openai", port, dir.path())
         .env(
             "BX_COUNCIL_OPENROUTER_BASE_URL",
@@ -6575,6 +7080,7 @@ fn an_openai_model_found_only_by_lookup_is_judged_on_its_public_entry() {
 fn the_dry_run_publishes_what_the_request_will_carry_not_what_was_typed() {
     let (port, _) = serve(mock(|_| reply(&prose())));
     let dir = TempDir::new().unwrap();
+    priced(dir.path(), "{}", &["a/one", "b/two"]);
     let out = bx("openai", port, dir.path())
         .args(["council", "SUBJECT", "--via", "openai", "-m", "a/one,b/two"])
         .args(["--max-tokens", "4000", "--effort", "minimal", "--dry-run"])
@@ -6652,21 +7158,16 @@ fn the_dry_run_states_each_members_retention() {
     let plan: serde_json::Value = serde_json::from_str(&run("json")).unwrap();
     assert_eq!(
         plan["members"][0]["retention"],
-        serde_json::json!({"requested_zdr": true, "mechanism": "account_policy",
-                           "enforced_per_request": false}),
+        serde_json::json!({"requested_zdr": true, "mechanism": "account_policy"}),
         "{plan}"
     );
     assert_eq!(
         plan["members"][1]["retention"]["mechanism"],
         "endpoint_routing"
     );
-    assert_eq!(
-        plan["members"][1]["retention"]["enforced_per_request"],
-        true
-    );
     let text = run("text");
     assert!(
-        text.contains("not enforced per request for anthropic/claude-opus-5.5 —"),
+        text.contains("retention zero data retention (ZDR) requested; what each provider keeps"),
         "{text}"
     );
 
@@ -6680,44 +7181,10 @@ fn the_dry_run_states_each_members_retention() {
     );
     let text = run("text");
     assert!(
-        text.contains(r#"retention not requested — "zdr": false is set"#),
+        text.contains(r#"retention none requested ("zdr": false in council.json)"#),
         "{text}"
     );
-    assert!(!text.contains("zero requested"), "{text}");
-}
-
-#[test]
-fn two_runs_cannot_share_one_out_directory() {
-    let (port, _) = serve(mock(|_| reply(&prose())));
-    let dir = TempDir::new().unwrap();
-    let out = dir.path().join("shared");
-    let run = |dir: &std::path::Path| {
-        bx("openrouter", port, dir)
-            .args([
-                "council",
-                "SUBJECT",
-                "--via",
-                "openrouter",
-                "-m",
-                "a/one,b/two",
-            ])
-            .args(["--progress", "false", "--out"])
-            .arg(&out)
-            .bounded_output()
-    };
-    let first = run(dir.path());
-    assert_eq!(first.status.code(), Some(0));
-    // Plant a live run's lock.
-    std::fs::remove_file(out.join("manifest.json")).unwrap();
-    std::fs::write(out.join(".council-lock"), "pid 1\n").unwrap();
-    let concurrent = run(dir.path());
-    assert_eq!(concurrent.status.code(), Some(2));
-    let err = String::from_utf8_lossy(&concurrent.stderr);
-    assert!(err.contains("another run holds"), "{err}");
-    assert!(
-        err.contains(".council-lock"),
-        "the refusal names the file: {err}"
-    );
+    assert!(!text.contains("(ZDR) requested"), "{text}");
 }
 
 /// A killed run's leftover `status.json` is not liveness.
@@ -6728,13 +7195,13 @@ fn a_run_whose_status_has_gone_cold_is_not_listed_as_running() {
     let run = root.join("20260905-120000-abc123");
     std::fs::create_dir_all(&run).unwrap();
     std::fs::write(run.join("brief.md"), "b").unwrap();
-    // No manifest, and a status a day older than twice its one-second clock.
+    // No manifest, a status written this instant, and the lock a killed run leaves.
+    std::fs::write(run.join("status.json"), r#"{"done":1,"total":2}"#).unwrap();
     std::fs::write(
-        run.join("status.json"),
-        r#"{"done":1,"total":2,"max_seconds":1}"#,
+        run.join(".council-lock"),
+        DEAD_PID_LOCK.to_owned() + "locked\n",
     )
     .unwrap();
-    age_by_days(&run.join("status.json"), 1);
     let out = bx_in(dir.path())
         .args(["council", "ls", "--format", "text"])
         .bounded_output();
@@ -6749,9 +7216,14 @@ fn a_dry_run_refuses_every_out_path_the_real_run_would() {
     let taken = dir.path().join("finished");
     std::fs::create_dir_all(&taken).unwrap();
     std::fs::write(taken.join("manifest.json"), "{}").unwrap();
-    for (what, path) in [
-        ("the root", std::path::PathBuf::from("/")),
-        ("a .git directory", dir.path().join(".git/x")),
+    for (what, path, why) in [
+        (
+            "the root",
+            std::path::PathBuf::from("/"),
+            "refusing to write to /",
+        ),
+        ("a .git directory", dir.path().join(".git/x"), ".git"),
+        ("a finished run", taken, "already contains manifest.json"),
     ] {
         let out = bx("openrouter", port, dir.path())
             .args([
@@ -6766,44 +7238,10 @@ fn a_dry_run_refuses_every_out_path_the_real_run_would() {
             ])
             .arg(&path)
             .bounded_output();
+        let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "a dry run blessed {what}");
+        assert!(err.contains(why), "{what} was refused as: {err}");
     }
-    // The lock is read, not taken: taking it would refuse the real run that follows.
-    let held = dir.path().join("held");
-    std::fs::create_dir_all(&held).unwrap();
-    std::fs::write(held.join(".council-lock"), "pid 1\n").unwrap();
-    // Nothing paid for yet, so the advice names only the live-run risk.
-    let empty = council_in(port, dir.path(), Some(&held), &["--dry-run"]);
-    let says = String::from_utf8_lossy(&empty.stderr).into_owned();
-    assert!(says.contains("only if no run is live"), "{says}");
-    std::fs::write(held.join("00-a_one.md"), "paid for").unwrap();
-    let dry = council_in(port, dir.path(), Some(&held), &["--dry-run"]);
-    assert_eq!(dry.status.code(), Some(2));
-    let err = String::from_utf8_lossy(&dry.stderr);
-    assert!(err.contains("another run holds"), "{err}");
-    assert!(err.contains("would overwrite them"), "{err}");
-    assert_eq!(
-        std::fs::read_to_string(held.join(".council-lock")).unwrap(),
-        "pid 1\n",
-        "the dry run took the lock instead of reading it"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_dangling_lock_link_is_refused_by_the_dry_run_as_by_the_real_run() {
-    let (port, seen) = serve(mock(|_| reply(&prose())));
-    let dir = TempDir::new().unwrap();
-    let out = dir.path().join("run");
-    std::fs::create_dir_all(&out).unwrap();
-    std::os::unix::fs::symlink(dir.path().join("gone"), out.join(".council-lock")).unwrap();
-    for extra in [&["--dry-run"][..], &[]] {
-        let r = council_in(port, dir.path(), Some(&out), extra);
-        let err = String::from_utf8_lossy(&r.stderr);
-        assert_eq!(r.status.code(), Some(2), "{extra:?}: {err}");
-        assert!(err.contains("only if no run is live"), "{extra:?}: {err}");
-    }
-    assert!(seen.lock().unwrap().iter().all(|b| b.is_empty()));
 }
 
 #[test]
@@ -7007,7 +7445,7 @@ fn a_retried_turn_that_carried_text_still_leaves_it_on_disk() {
             serde_json::json!({
                 "choices": [{"finish_reason": "error",
                              "message": {"content": format!("PAID DRAFT {}", "x".repeat(600))}}],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 900}
+                "usage": {"prompt_tokens": 10, "completion_tokens": 900, "cost": 0.001}
             })
             .to_string(),
         )
@@ -7048,7 +7486,7 @@ fn the_manifest_separates_the_cap_that_was_set_from_the_one_escalation_reached()
                 200,
                 serde_json::json!({
                     "choices": [{"finish_reason": "length", "message": {"content": "cut"}}],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 1024}
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 1024, "cost": 0.001}
                 })
                 .to_string(),
             )
@@ -7126,7 +7564,10 @@ fn two_spellings_that_reach_one_wire_id_are_one_member() {
         .bounded_output();
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{err}");
-    assert!(err.contains("duplicate models were merged"), "{err}");
+    assert!(
+        err.contains("are one model (`claude-opus-5-5` on anthropic)"),
+        "{err}"
+    );
 }
 
 /// Vendor SDK variables point other tools at routers; the council reads only its own.
@@ -7301,7 +7742,7 @@ fn status_takes_a_bare_run_id_as_well_as_a_path() {
         .unwrap()
         .to_string();
     let by_id = bx("openrouter", port, dir.path())
-        .args(["council", "status", "--out", &id])
+        .args(["council", "status", &id])
         .bounded_output();
     assert_eq!(
         by_id.status.code(),
@@ -7329,6 +7770,7 @@ fn a_filled_context_window_is_terminal_and_names_its_own_lever() {
         )
     }));
     let dir = TempDir::new().unwrap();
+    priced(dir.path(), "{}", &["a/one", "b/two"]);
     let out = bx("anthropic", port, dir.path())
         .args([
             "council",
@@ -7375,6 +7817,7 @@ fn a_filled_context_window_is_terminal_and_names_its_own_lever() {
         }
     }));
     let held_dir = TempDir::new().unwrap();
+    priced(held_dir.path(), "{}", &["a/one", "b/two"]);
     let held_out = bx("anthropic", held_port, held_dir.path())
         .args([
             "council",
@@ -7451,46 +7894,6 @@ fn a_search_that_finds_nothing_is_neither_grounding_nor_an_error() {
     assert_eq!(m["members"][0]["status"], "delivered");
 }
 
-/// A direct wire reports no price, so a cap over an unrated direct member could never bind.
-#[test]
-fn a_cap_over_an_unrated_direct_member_is_refused_before_any_request() {
-    let (port, seen) = serve(mock(|_| anthropic_reply(&prose())));
-    let dir = TempDir::new().unwrap();
-    let run = |extra: &[&str], config: Option<&str>| {
-        let cfg_dir = dir.path().join("brave-search");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-        let _ = std::fs::remove_file(cfg_dir.join("council.json"));
-        if let Some(c) = config {
-            std::fs::write(cfg_dir.join("council.json"), c).unwrap();
-        }
-        bx("anthropic", port, dir.path())
-            .args(["council", "SUBJECT", "--via", "anthropic", "-m", "x/alpha"])
-            .args(["--progress", "false", "--out"])
-            .arg(dir.path().join("run"))
-            .args(extra)
-            .bounded_output()
-    };
-    for (extra, config) in [
-        (&["--max-usd", "0.01"][..], None),
-        (&["--max-usd", "0.01", "--dry-run"][..], None),
-        (&[][..], Some(r#"{"max_usd": 0.01}"#)),
-    ] {
-        let out = run(extra, config);
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(2), "{extra:?} {config:?}: {err}");
-        assert!(
-            err.contains("x/alpha") && err.contains("\"rates\" in council.json"),
-            "{err}"
-        );
-    }
-    assert!(seen.lock().unwrap().is_empty(), "nothing may be sent");
-    let rated = run(
-        &["--max-usd", "0.01", "--dry-run"],
-        Some(r#"{"rates": {"x/alpha": [1, 2]}}"#),
-    );
-    assert_eq!(rated.status.code(), Some(0), "a rated member is capped");
-}
-
 #[test]
 fn every_free_command_has_a_human_form_and_it_says_the_same_thing() {
     let (port, _) = serve(mock(|_| reply(&prose())));
@@ -7523,7 +7926,7 @@ fn every_free_command_has_a_human_form_and_it_says_the_same_thing() {
     assert!(tasks.contains("audit"), "{tasks}");
 
     let pruned = text(&["prune"]);
-    assert!(pruned.contains("0 run(s) removed"), "{pruned}");
+    assert!(pruned.contains("removed 0 run(s)"), "{pruned}");
     assert!(
         pruned.contains("30 days"),
         "the window is part of the answer: {pruned}"
@@ -7570,9 +7973,7 @@ fn every_free_command_has_a_human_form_and_it_says_the_same_thing() {
     assert!(listed["runs"][0].get("useful").is_none(), "{listed}");
 
     // `set-key` is exempt: it is interactive and writes nothing to stdout.
-    for word in [
-        "ls", "status", "tasks", "prune", "doctor", "models", "findings",
-    ] {
+    for word in ["ls", "status", "tasks", "prune", "doctor", "findings"] {
         let out = text(&[word]);
         assert!(!out.is_empty(), "`{word} --format text` printed nothing");
         assert!(
@@ -7611,7 +8012,7 @@ fn doctor_renders_every_shape_a_configuration_can_take() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("not requested"), "zdr off: {text}");
     // With zdr off, OpenAI is sent store:true, which opts into storage.
-    assert!(text.contains("sent store:true"), "zdr off: {text}");
+    assert!(text.contains("sends store: true"), "zdr off: {text}");
     assert!(
         text.contains("direct      openai"),
         "the configured list: {text}"
@@ -7621,7 +8022,7 @@ fn doctor_renders_every_shape_a_configuration_can_take() {
         "a key in the wrong slot is a fault, not a tick: {text}"
     );
     assert!(
-        text.contains("no rate — --max-usd cannot bound"),
+        text.contains("no rate, so --max-usd cannot count this member"),
         "an unpriceable direct member says so: {text}"
     );
     assert_eq!(out.status.code(), Some(2), "{text}");
@@ -7645,10 +8046,12 @@ fn doctor_json_retention_detail_matches_the_zdr_setting_it_reports() {
         .find(|w| w["transport"] == "openai")
         .unwrap_or_else(|| panic!("{v}"));
     assert!(
-        openai["detail"].as_str().unwrap().contains("store:true"),
+        openai["detail"].as_str().unwrap().contains("store: true"),
         "{openai}"
     );
     assert!(openai.get("under_zdr").is_none(), "{openai}");
+    // No request alone guarantees that nothing is kept, so no key claims it.
+    assert!(openai.get("enforced_per_request").is_none(), "{openai}");
 }
 
 /// A refusal sends no generation.
@@ -7657,7 +8060,6 @@ fn the_credit_probe_maps_each_answer_to_the_code_a_member_would_have_produced() 
     let err = r#"{"error":"x"}"#;
     for (status, body, want, needle) in [
         (401, err, 3, "rejected the API key"),
-        (403, err, 3, "rejected the API key"),
         // A negative account balance: a 402, with `limit_remaining` untouched.
         (
             402,
@@ -7711,6 +8113,7 @@ fn an_all_direct_panel_sends_no_credit_probe() {
         }
     }));
     let dir = TempDir::new().unwrap();
+    priced(dir.path(), "{}", &["a/one", "b/two"]);
     let out = bx("anthropic", port, dir.path())
         .env(
             "BX_COUNCIL_OPENROUTER_BASE_URL",
@@ -7792,6 +8195,7 @@ fn a_direct_roster_401_refuses_with_exit_3_and_a_403_fails_open() {
             }
         }));
         let dir = TempDir::new().unwrap();
+        priced(dir.path(), "{}", &["a/one", "b/two"]);
         let out = bx("anthropic", port, dir.path())
             .args([
                 "council",
@@ -7839,7 +8243,7 @@ fn stdin_is_bounded_by_the_same_clock_a_file_subject_is() {
     );
     assert_eq!(out.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("stdin was not readable"),
+        String::from_utf8_lossy(&out.stderr).contains("stdin did not end in 2s"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -7933,9 +8337,7 @@ fn a_lost_chain_is_replayed_statelessly_rather_than_retried() {
     }));
     let dir = TempDir::new().unwrap();
     // ZDR (on by default) sends every OpenAI request stateless, leaving no chain to lose.
-    let cfg_dir = dir.path().join("brave-search");
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    std::fs::write(cfg_dir.join("council.json"), r#"{"zdr": false}"#).unwrap();
+    priced(dir.path(), r#"{"zdr": false}"#, &["a/one", "b/two"]);
     let out = bx("openai", port, dir.path())
         .args(["council", "SUBJECT", "--via", "openai", "-m", "a/one,b/two"])
         .args(["--progress", "false", "--out"])
@@ -7982,6 +8384,7 @@ fn a_default_zdr_openai_member_sends_store_false_and_never_chains() {
         )
     }));
     let dir = TempDir::new().unwrap();
+    priced(dir.path(), "{}", &["a/one"]);
     let out = bx("openai", port, dir.path())
         .args(["council", "SUBJECT", "--via", "openai", "-m", "a/one"])
         .args(["--progress", "false", "--out"])
@@ -8109,21 +8512,24 @@ fn a_dry_run_reports_what_past_runs_of_this_panel_were_charged() {
         })
     };
 
-    // No history: `observed` is absent, not null; "no cap" is a known null.
+    // No history: `observed` is absent, not null.
     let cold = plan(&[]);
     assert!(cold["cost"].get("observed").is_none(), "{}", cold["cost"]);
-    assert!(cold["cost"]["max_usd"].is_null(), "{}", cold["cost"]);
 
     // Three priced runs: the floor for a p90.
     let rows: Vec<String> = (0..3)
         .flat_map(|i| {
             [("a/one", 1.0), ("b/two", 2.0)].map(move |(m, c)| {
                 format!(
-                    r#"{{"run":"r{i}","dir":"/x","model":"{m}","cost_usd":{c},"cost_source":"reported"}}"#
+                    r#"{{"run":"r{i}","dir":"/x","task":"ask","model":"{m}","cost_usd":{c},"cost_source":"reported"}}"#
                 )
             })
         })
         .collect();
+    // A row that names no task is no run of this one.
+    let untasked = rows.join("\n").replace(r#""task":"ask","#, "") + "\n";
+    std::fs::write(root.join("history.jsonl"), untasked).unwrap();
+    assert!(plan(&[])["cost"].get("observed").is_none());
     std::fs::write(root.join("history.jsonl"), rows.join("\n") + "\n").unwrap();
 
     let warm = plan(&[]);
@@ -8138,7 +8544,7 @@ fn a_dry_run_reports_what_past_runs_of_this_panel_were_charged() {
     // History carries no token counts, so no rate is derivable from it.
     assert!(warm["cost"].get("priced").is_none(), "{}", warm["cost"]);
     assert!(
-        seen["note"].as_str().unwrap().contains("not a bound"),
+        seen["note"].as_str().unwrap().contains("without searches"),
         "{seen}"
     );
     // Every row was read, so no window is mentioned.
@@ -8211,7 +8617,17 @@ fn findings_splits_each_reply_and_reads_the_member_list_from_the_manifest() {
             "the breaking condition. ".repeat(20)
         ))
     }));
-    let r = council(port, &["-m", "a/one,b/two", "--progress", "false"]);
+    let r = council(
+        port,
+        &[
+            "-m",
+            "a/one,b/two",
+            "--task",
+            "design-review",
+            "--progress",
+            "false",
+        ],
+    );
     let dir = r.manifest()["dir"].as_str().unwrap().to_string();
     let out = bx_in(r.dir.path())
         .args(["council", "findings", "--out", &dir])
@@ -8283,7 +8699,7 @@ fn findings_splits_each_reply_and_reads_the_member_list_from_the_manifest() {
     // The whole sentence: a bare "manifest.json" would also match an ENOENT message.
     assert!(
         String::from_utf8_lossy(&out.stderr)
-            .contains("no manifest.json and no member replies — not a readable run"),
+            .contains("holds no manifest.json and no replies for findings to read"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -8445,7 +8861,14 @@ fn scoring_a_run_that_does_not_exist_refuses_rather_than_appending_an_orphan() {
         r#"{"ts":"now","done":1,"total":2}"#,
     )
     .unwrap();
-    refused(&["useful-yes"], "or stopped too recently to tell");
+    // Live: this process holds the lock, as the run's would.
+    std::fs::write(
+        run.join(".council-lock"),
+        format!("pid {} at now\n", std::process::id()),
+    )
+    .unwrap();
+    refused(&["useful-yes"], "is still running");
+    std::fs::remove_file(run.join(".council-lock")).unwrap();
 
     std::fs::write(
         run.join("manifest.json"),
@@ -8462,7 +8885,9 @@ fn scoring_a_run_that_does_not_exist_refuses_rather_than_appending_an_orphan() {
     // Both verdicts: a dry-run guard keyed on `useful` would let one through.
     let dry = bare(&["useful-yes", "20260907-120000-abcdef", "--dry-run"]);
     assert_eq!(dry.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&dry.stdout).contains("\"useful\":true"));
+    let said = String::from_utf8_lossy(&dry.stdout).into_owned();
+    assert!(said.contains("\"useful\":true"), "{said}");
+    assert!(said.contains("\"dry_run\":true"), "{said}");
     assert!(
         !root.join("scores.jsonl").exists(),
         "useful-yes --dry-run wrote a verdict"
@@ -8616,31 +9041,187 @@ fn results_come_back_in_requested_order_whatever_order_they_finish_in() {
     assert!(r.read("02-c_three.md").contains("c/three"));
 }
 
+/// Every entry of `dir` by name: a file's bytes, or how a link or other entry prints.
+fn snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| {
+            let p = e.path();
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            let what = if m.is_file() {
+                std::fs::read(&p).unwrap_or_default()
+            } else {
+                format!("{:?} {:?}", m.file_type(), std::fs::read_link(&p).ok()).into_bytes()
+            };
+            (e.file_name().to_string_lossy().into_owned(), what)
+        })
+        .collect()
+}
+
+const IN_USE: &str = "; pass an empty or new directory";
+
+/// A live `--out` run, then the same run killed, then its lock deleted by hand: each time a
+/// second run is refused before any request, told the remedy that works, and changes no byte.
 #[test]
-fn a_run_that_fails_before_publishing_still_releases_its_out_lock() {
-    let (port, _) = serve(mock(|_| reply(&prose())));
+fn a_live_or_killed_out_run_is_never_run_into_again() {
+    let port = drip_server_unless(std::time::Duration::ZERO, |_, body| {
+        body.contains("\"model\":\"a/one\"")
+            .then(|| reply(&prose()))
+    });
     let dir = TempDir::new().unwrap();
     let out = dir.path().join("run");
-    // `brief.md` is the first write after the lock; a directory there makes it fail.
-    std::fs::create_dir_all(out.join("brief.md")).unwrap();
-    let failed = council_in(port, dir.path(), Some(&out), &[]);
-    assert_eq!(
-        failed.status.code(),
-        Some(2),
-        "the write was expected to fail"
-    );
+    let mut child = bx("openrouter", port, dir.path())
+        .args(["council", "SUBJECT", "--via", "openrouter"])
+        .args(["-m", "a/one,b/two", "--max-seconds", "120"])
+        .args(["--progress", "false", "--out"])
+        .arg(&out)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // The live run's last write while `b/two` hangs: a snapshot taken at the reply alone can
+    // catch this file half way through its rename.
+    wait_until("the first member to be counted in status.json", || {
+        std::fs::read_to_string(out.join("status.json")).is_ok_and(|s| s.contains("\"done\":1"))
+    });
+    let (fresh, seen) = serve(mock(|_| reply(&prose())));
+    let refused = |state: &str| {
+        let before = snapshot(&out);
+        let again = council_in(fresh, dir.path(), Some(&out), &[]);
+        let err = String::from_utf8_lossy(&again.stderr);
+        assert_eq!(again.status.code(), Some(2), "{state}: {err}");
+        assert!(
+            err.contains(&format!("already contains brief.md{IN_USE}")),
+            "{state}: {err}"
+        );
+        assert_eq!(snapshot(&out), before, "{state}: a refused run wrote");
+    };
+    refused("live");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(out.join(".council-lock").exists(), "a killed run's lock");
+    refused("killed");
+    std::fs::remove_file(out.join(".council-lock")).unwrap();
+    refused("killed, lock deleted");
     assert!(
-        !out.join(".council-lock").exists(),
-        "the lock outlived the run that took it"
+        seen.lock().unwrap().is_empty(),
+        "a refused run sent a request"
     );
 }
 
-/// With no manifest, the lock is what refuses a second `--out` over the paid replies.
+/// A dead pid above any `pid_max`, and our own, which is always live.
+fn lock_text(own_pid: bool, locked: bool) -> String {
+    let pid = if own_pid {
+        std::process::id()
+    } else {
+        2_147_483_647
+    };
+    let tail = if locked { "locked\n" } else { "" };
+    format!("pid {pid} at 2026-01-01T00:00:00Z\n{tail}")
+}
+
+/// One way a `.council-lock` can exist. `plant` returns what must stay open for the state to hold.
+type LockState = (&'static str, fn(&std::path::Path) -> Option<std::fs::File>);
+
+/// Every `.council-lock` state except absent. The links point at `../victim`.
+const LOCK_STATES: [LockState; 10] = [
+    ("held", |lock| {
+        std::fs::write(lock, lock_text(false, true)).unwrap();
+        let f = std::fs::File::options().write(true).open(lock).unwrap();
+        f.try_lock().unwrap();
+        Some(f)
+    }),
+    ("unheld-locked-own-pid", |lock| {
+        std::fs::write(lock, lock_text(true, true)).unwrap();
+        None
+    }),
+    ("unheld-dead-pid", |lock| {
+        std::fs::write(lock, lock_text(false, false)).unwrap();
+        None
+    }),
+    ("unheld-own-pid", |lock| {
+        std::fs::write(lock, lock_text(true, false)).unwrap();
+        None
+    }),
+    ("empty", |lock| {
+        std::fs::write(lock, "").unwrap();
+        None
+    }),
+    ("not-text", |lock| {
+        std::fs::write(lock, b"pid \xff\nlocked\n").unwrap();
+        None
+    }),
+    // What a dead holder's lock says: read, it would let prune remove the run.
+    ("mode-000", |lock| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(lock, lock_text(false, true)).unwrap();
+        std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        None
+    }),
+    ("link", |lock| {
+        std::os::unix::fs::symlink("../victim", lock).unwrap();
+        None
+    }),
+    ("dangling-link", |lock| {
+        std::os::unix::fs::symlink("../gone", lock).unwrap();
+        None
+    }),
+    ("fifo", |lock| {
+        mkfifo(lock);
+        None
+    }),
+];
+
+/// The lock state table for a run start: whatever the lock is, the dry run and the run refuse
+/// before any request, name the file, and leave it and a link's target as they were. Beside an
+/// artifact, the artifact is named.
 #[test]
-fn a_run_whose_manifest_write_failed_keeps_its_out_lock() {
+fn any_lock_in_out_refuses_the_run_and_the_dry_run_alike() {
+    let (port, seen) = serve(mock(|_| reply(&prose())));
+    let dir = TempDir::new().unwrap();
+    // What a dead holder's lock says, so a probe that follows the link would call it dead.
+    std::fs::write(dir.path().join("victim"), lock_text(false, true)).unwrap();
+    for (state, plant) in LOCK_STATES {
+        let out = dir.path().join(state);
+        std::fs::create_dir(&out).unwrap();
+        let _held = plant(&out.join(".council-lock"));
+        let before = snapshot(&out);
+        for extra in [&["--dry-run"][..], &[]] {
+            let r = council_in(port, dir.path(), Some(&out), extra);
+            let err = String::from_utf8_lossy(&r.stderr);
+            assert_eq!(r.status.code(), Some(2), "{state} {extra:?}: {err}");
+            assert!(
+                err.contains(&format!("already contains .council-lock{IN_USE}")),
+                "{state} {extra:?}: {err}"
+            );
+            assert_eq!(snapshot(&out), before, "{state} {extra:?}");
+        }
+        std::fs::write(out.join("manifest.json"), "{}").unwrap();
+        let r = council_in(port, dir.path(), Some(&out), &[]);
+        let err = String::from_utf8_lossy(&r.stderr);
+        assert!(
+            err.contains(&format!("already contains manifest.json{IN_USE}")),
+            "{state}: {err}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("victim")).unwrap(),
+        lock_text(false, true)
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "a refused run sent a request"
+    );
+}
+
+/// A run that lost its manifest still releases its lock: the files it wrote refuse the next run,
+/// which pays nothing and replaces no reply.
+#[test]
+fn a_run_whose_manifest_write_failed_releases_its_lock_and_is_not_run_into() {
     let dir = TempDir::new().unwrap();
     let out = dir.path().join("run");
-    // Planted mid-run, past the finished-run guard: only the manifest's rename then fails.
+    // Planted mid-run, past every check: only the manifest's rename then fails.
     let plant = out.join("manifest.json").join("x");
     let (port, seen) = serve(mock(move |_| {
         std::fs::create_dir_all(&plant).ok();
@@ -8648,20 +9229,130 @@ fn a_run_whose_manifest_write_failed_keeps_its_out_lock() {
     }));
     let first = council_in(port, dir.path(), Some(&out), &[]);
     assert_eq!(first.status.code(), Some(0));
-    assert!(
-        out.join(".council-lock").is_file(),
-        "a run with no manifest released the lock guarding its replies"
-    );
-    let paid = std::fs::read(out.join("00-a_one.md")).unwrap();
-    let asked = || {
-        let s = seen.lock().unwrap();
-        s.iter().filter(|b| b.contains("\"messages\"")).count()
-    };
-    let before = asked();
+    assert!(!out.join(".council-lock").exists(), "the lock was kept");
+    // The other check that would refuse, taken away: `brief.md` alone must.
+    std::fs::remove_dir_all(out.join("manifest.json")).unwrap();
+    let before = snapshot(&out);
+    let asked = seen.lock().unwrap().len();
     let again = council_in(port, dir.path(), Some(&out), &[]);
-    assert_eq!(again.status.code(), Some(2));
-    assert_eq!(asked(), before, "the second run paid");
-    assert_eq!(std::fs::read(out.join("00-a_one.md")).unwrap(), paid);
+    let err = String::from_utf8_lossy(&again.stderr);
+    assert_eq!(again.status.code(), Some(2), "{err}");
+    assert!(err.contains("already contains brief.md"), "{err}");
+    assert_eq!(seen.lock().unwrap().len(), asked, "the second run paid");
+    assert_eq!(snapshot(&out), before);
+}
+
+/// `bx` with an address-space limit and a thread stack size, so a chosen thread cannot start.
+#[cfg(target_os = "linux")]
+fn starved(c: &mut Command, stack: u64, limit: Option<u64>) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    c.env("RUST_MIN_STACK", stack.to_string());
+    // SAFETY: `setrlimit` is async-signal-safe.
+    unsafe {
+        c.pre_exec(move || {
+            if let Some(max) = limit {
+                let lim = libc::rlimit {
+                    rlim_cur: max,
+                    rlim_max: max,
+                };
+                if libc::setrlimit(libc::RLIMIT_AS, &lim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// A run the OS refuses a thread: with room for none (the writer) or for one (the first worker),
+/// it exits 2 with the cause, sends nothing and leaves `--out` empty, `trace.jsonl` included, so
+/// the same command then runs there. With room for two, the second worker is refused and stderr
+/// says so once. A panic would abort a release build. The roster is cached first, because a
+/// pre-flight request needs a thread of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_that_cannot_start_its_threads_is_refused_before_any_request() {
+    const STACK: u64 = 1 << 29;
+    let (port, seen) = serve(Arc::new(|path: &str, _: &str| {
+        if path.contains("/v1/models") {
+            (200, r#"{"data":[{"id":"one"},{"id":"two"}]}"#.into())
+        } else {
+            anthropic_reply(&prose())
+        }
+    }));
+    let dir = TempDir::new().unwrap();
+    priced(dir.path(), "{}", &["a/one", "b/two"]);
+    let run = |out: &std::path::Path| {
+        let mut c = bx("anthropic", port, dir.path());
+        c.env(
+            "BX_COUNCIL_OPENROUTER_BASE_URL",
+            format!("http://127.0.0.1:{port}"),
+        )
+        .args([
+            "council",
+            "SUBJECT",
+            "--via",
+            "anthropic",
+            "-m",
+            "a/one,b/two",
+        ])
+        .args(["--tools", "none", "--progress", "false", "--trace", "--out"])
+        .arg(out);
+        c
+    };
+    let warm = run(&dir.path().join("warm"))
+        .arg("--dry-run")
+        .bounded_output();
+    assert_eq!(warm.status.code(), Some(0));
+    let asked = seen.lock().unwrap().len();
+    for (what, stack, limit) in [
+        ("no thread", 1 << 62, None),
+        ("the writer only", STACK, Some(STACK + STACK / 2)),
+    ] {
+        let out = dir.path().join(what);
+        let r = starved(&mut run(&out), stack, limit).bounded_output();
+        let err = String::from_utf8_lossy(&r.stderr);
+        assert_eq!(r.status.code(), Some(2), "{what}: {err}");
+        assert!(err.contains("cannot start a thread: "), "{what}: {err}");
+        let left: Vec<_> = std::fs::read_dir(&out).unwrap().flatten().collect();
+        assert!(left.is_empty(), "{what}: {left:?}");
+    }
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        asked,
+        "a refused run sent a request"
+    );
+    // Room for the writer and one worker. That worker's own request then finds no thread for
+    // its DNS lookup, so only the warning is judged.
+    let out = dir.path().join("one worker");
+    let r = starved(&mut run(&out), STACK, Some(2 * STACK + STACK / 2)).bounded_output();
+    let err = String::from_utf8_lossy(&r.stderr);
+    let said = "warning: cannot start a thread: ";
+    assert_eq!(err.matches(said).count(), 1, "{err}");
+    assert!(
+        err.contains("; the run continues with at most 1 member(s) at a time"),
+        "{err}"
+    );
+    assert_ne!(r.status.code(), Some(2), "{err}");
+    // The directory a refused run left is taken by the same command.
+    let again = run(&dir.path().join("no thread")).bounded_output();
+    assert_eq!(again.status.code(), Some(0), "{:?}", again);
+}
+
+/// Piped stdin is read on a thread; refused one, `bx` says so and exits 2.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stdin_subject_whose_reader_thread_cannot_start_is_refused() {
+    let (port, _) = serve(mock(|_| reply(&prose())));
+    let dir = TempDir::new().unwrap();
+    let mut c = bx("openrouter", port, dir.path());
+    c.args(["council", "-", "--via", "openrouter", "-m", "a/one"])
+        .args(["--dry-run", "--progress", "false"])
+        .stdin(Stdio::piped());
+    let r = starved(&mut c, 1 << 62, None).bounded_output();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert_eq!(r.status.code(), Some(2), "{err}");
+    assert!(err.contains("cannot start a thread to read stdin"), "{err}");
 }
 
 /// Global flags are validated in `main.rs`; other commands keep prose-only refusals.
@@ -8684,6 +9375,12 @@ fn a_global_flag_refusal_answers_council_in_the_format_it_asked_for() {
     let other = refuse(&["--timeout", "0", "web", "hi"]);
     assert_eq!(other.status.code(), Some(2));
     assert!(other.stdout.is_empty());
+    // Byte for byte as before council: sanitised, this message loses the character it names.
+    let named = refuse(&["--endpoint", "/a\x7f", "web", "hi"]);
+    assert_eq!(
+        String::from_utf8_lossy(&named.stderr),
+        "error: --endpoint contains disallowed character '\x7f'\n"
+    );
 }
 
 /// Honours `--config` and `--api-key`, and neither prompts nor migrates a legacy key file.
@@ -8721,7 +9418,10 @@ fn doctor_reports_the_brave_key_the_run_would_use_and_migrates_nothing() {
     // A malformed key is a fault, not "not set": the repairs differ.
     let bad = brave(&["--api-key", "not a brave key"]);
     assert_eq!(bad["set"], false);
-    assert_ne!(bad["detail"], "not set — bx config set-key <KEY>", "{bad}");
+    assert_ne!(
+        bad["detail"], "not set; run `bx config set-key <KEY>`",
+        "{bad}"
+    );
     assert!(
         !legacy.join("config.json").exists(),
         "doctor migrated the legacy key it was only asked about"
@@ -8791,7 +9491,7 @@ fn a_short_discarded_draft_is_named_discarded_not_short() {
         (
             200,
             serde_json::json!({"choices": [{"finish_reason": finish,
-                "message": {"content": text}}], "usage": {}})
+                "message": {"content": text}}], "usage": {"cost": 0.001}})
             .to_string(),
         )
     }));
@@ -8959,7 +9659,7 @@ fn a_losing_scratchpad_that_wrote_nothing_leaves_the_partial_alone() {
         "the file held the published answer and was kept anyway"
     );
     assert!(
-        !r.stderr().contains("holds paid text"),
+        !r.stderr().contains("holds text the reply does not"),
         "a copy of the reply was announced as text the reply does not have: {}",
         r.stderr()
     );
@@ -9107,25 +9807,60 @@ fn an_oversized_search_response_is_billed_and_named_as_too_large() {
     );
 }
 
-/// A dial that never reached Brave cost nothing, so it is retried: here the listener comes up
-/// while the first attempt's wait runs.
+/// A loopback socket that is bound and refuses connections until `listen`. The port is held
+/// from the start, so no other process can take it.
+fn bound_not_listening() -> (std::os::fd::OwnedFd, u16) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: plain socket calls on a descriptor owned here; all-zero is a valid `sockaddr_in`.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        let fd = OwnedFd::from_raw_fd(fd);
+        libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        let at = (&raw mut addr).cast::<libc::sockaddr>();
+        assert_eq!(libc::bind(fd.as_raw_fd(), at, len), 0);
+        assert_eq!(libc::getsockname(fd.as_raw_fd(), at, &mut len), 0);
+        (fd, u16::from_be(addr.sin_port))
+    }
+}
+
+/// A dial that never reached Brave cost nothing, so it is retried. Brave refuses connections
+/// until the search was asked for and `REFUSING` has passed, and the search that then lands
+/// must come a retry wait later.
 #[test]
 fn a_search_that_never_reached_brave_is_retried_once_the_dial_recovers() {
-    let (port, _) = serve(mock(|body| {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+    // A refused dial leaves nothing to observe, so the refusing window is timed: far longer
+    // than the dial takes, and shorter than the one-second retry wait.
+    const REFUSING: Duration = Duration::from_millis(300);
+    let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+    let asked_tx = Mutex::new(asked_tx);
+    let (port, _) = serve(mock(move |body| {
         if answered(body) {
             reply(&prose())
         } else {
+            asked_tx.lock().unwrap().send(()).ok();
             tool_call("q")
         }
     }));
-    // Reserve a port, then free it: connections are refused until the thread binds it again.
-    let brave = TcpListener::bind("127.0.0.1:0").unwrap();
-    let brave_port = brave.local_addr().unwrap().port();
-    drop(brave);
+    let (brave, brave_port) = bound_not_listening();
+    let (landed_tx, landed_rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        thread::sleep(std::time::Duration::from_millis(300));
-        let listener = TcpListener::bind(("127.0.0.1", brave_port)).unwrap();
+        if asked_rx.recv_timeout(Duration::from_secs(60)).is_err() {
+            return;
+        }
+        thread::sleep(REFUSING);
+        // SAFETY: `brave` is a bound socket owned by this thread.
+        assert_eq!(unsafe { libc::listen(brave.as_raw_fd(), 16) }, 0);
+        let opened = Instant::now();
+        let listener = TcpListener::from(brave);
         for mut sock in listener.incoming().flatten() {
+            landed_tx.send(opened.elapsed()).ok();
             if read_request(&mut sock).is_some() {
                 let (_, hit) = search_hit();
                 let _ = sock.write_all(
@@ -9150,6 +9885,11 @@ fn a_search_that_never_reached_brave_is_retried_once_the_dial_recovers() {
         .bounded_output();
     let m: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(m["members"][0]["brave"]["grounded"], 1, "{m}");
+    let waited = landed_rx.try_recv().expect("no search landed");
+    assert!(
+        waited >= Duration::from_secs(1) - REFUSING - Duration::from_millis(100),
+        "the search landed {waited:?} after Brave came up: the first dial, so nothing was retried"
+    );
 }
 
 /// A rate limit that never lifts costs three requests and one marker, never more.
@@ -9175,6 +9915,51 @@ fn a_search_gives_up_after_two_rate_limit_waits_with_the_429_marker() {
             .iter()
             .any(|b| b.contains("(search error HTTP 429)")),
         "the marker never reached the model"
+    );
+}
+
+/// Brave may have served and billed a search that timed out, so it is not sent again: one
+/// request, and the timeout reaches the model as the result.
+#[test]
+fn a_search_that_timed_out_is_not_sent_again() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let (port, seen) = serve(Arc::new(move |path: &str, body: &str| match path {
+        p if is_free_probe(p) => (200, r#"{"data":{}}"#.into()),
+        p if p.contains("/llm/context") => {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            thread::sleep(std::time::Duration::from_secs(3));
+            search_hit()
+        }
+        _ if answered(body) => reply(&prose()),
+        _ => tool_call("q"),
+    }));
+    let dir = TempDir::new().unwrap();
+    let out = bx("openrouter", port, dir.path())
+        .args([
+            "--timeout",
+            "1",
+            "council",
+            "SUBJECT",
+            "--via",
+            "openrouter",
+        ])
+        .arg("--out")
+        .arg(dir.path().join("run"))
+        .args(["-m", "a/one", "--progress", "false"])
+        .bounded_output();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|b| b.contains("(search error: timeout")),
+        "the timeout never reached the model"
     );
 }
 
@@ -9256,13 +10041,13 @@ fn prune_dry_run_names_what_it_would_remove_and_removes_nothing() {
         said.contains("would remove 20260101-120000-aaaaaa"),
         "{said}"
     );
-    assert!(said.contains("nothing was deleted"), "{said}");
+    assert!(said.contains("Nothing was deleted"), "{said}");
     assert!(run.exists(), "a dry run deleted the run it was describing");
     assert!(stale.exists(), "a dry run deleted a cached roster");
     let real = prune(&[]);
     let done = String::from_utf8_lossy(&real.stdout);
     assert!(done.contains("removed 20260101-120000-aaaaaa"), "{done}");
-    assert!(done.contains("2 bytes of expired roster cache"), "{done}");
+    assert!(done.contains("2 bytes of expired model lists"), "{done}");
     assert!(!run.exists());
     assert!(!stale.exists());
 }
@@ -9304,7 +10089,7 @@ fn set_key_refuses_rather_than_drops_an_unknown_config_field() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"sk-or-v1-realkeyrealkeyrealkey\n");
+        .write_all(b"sk-or-v1-fakekeyfakekeyfakekey\n");
     let out = finish(child);
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{err}");
@@ -9313,7 +10098,6 @@ fn set_key_refuses_rather_than_drops_an_unknown_config_field() {
 }
 
 /// The link's target is left alone.
-#[cfg(unix)]
 #[test]
 fn council_set_key_replaces_a_symlinked_config_like_bx_config_does() {
     let dir = TempDir::new().unwrap();
@@ -9332,7 +10116,7 @@ fn council_set_key_replaces_a_symlinked_config_like_bx_config_does() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"sk-or-v1-realkeyrealkeyrealkey\n")
+        .write_all(b"sk-or-v1-fakekeyfakekeyfakekey\n")
         .unwrap();
     let out = finish(child);
     assert_eq!(
@@ -9345,7 +10129,7 @@ fn council_set_key_replaces_a_symlinked_config_like_bx_config_does() {
     assert!(
         std::fs::read_to_string(&path)
             .unwrap()
-            .contains("sk-or-v1-realkeyrealkeyrealkey")
+            .contains("sk-or-v1-fakekeyfakekeyfakekey")
     );
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
 }
@@ -9423,13 +10207,11 @@ fn a_verdict_recorded_through_another_spelling_of_the_state_root_is_listed_by_ls
 }
 
 /// Named on stderr and not counted as freed.
-#[cfg(unix)]
 #[test]
 fn prune_warns_about_a_roster_it_cannot_remove() {
     use std::os::unix::fs::PermissionsExt;
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
-        return; // root unlinks through any mode
+    if !modes_bind() {
+        return;
     }
     let dir = TempDir::new().unwrap();
     let cache = dir.path().join("bx").join("council").join("cache");
@@ -9456,7 +10238,6 @@ fn prune_warns_about_a_roster_it_cannot_remove() {
 }
 
 /// A `cache` that is a link or a file is not swept, and stderr says so.
-#[cfg(unix)]
 #[test]
 fn prune_says_so_when_it_will_not_sweep_a_cache_it_cannot_trust() {
     let dir = TempDir::new().unwrap();
@@ -9491,7 +10272,7 @@ fn prune_says_so_when_it_will_not_sweep_a_cache_it_cannot_trust() {
     std::os::unix::fs::symlink(&elsewhere, root.join("cache")).unwrap();
     let out = prune();
     let said = String::from_utf8_lossy(&out.stderr);
-    assert!(said.contains("no roster was swept"), "{said}");
+    assert!(said.contains("no model list was removed"), "{said}");
     assert!(bait.exists(), "the sweep followed a link out of the root");
     let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(j["stale_cache_bytes"], 0, "{j}");
@@ -9499,7 +10280,7 @@ fn prune_says_so_when_it_will_not_sweep_a_cache_it_cannot_trust() {
     std::fs::remove_file(root.join("cache")).unwrap();
     std::fs::write(root.join("cache"), "not a directory").unwrap();
     let said = String::from_utf8_lossy(&prune().stderr).into_owned();
-    assert!(said.contains("no roster was swept"), "{said}");
+    assert!(said.contains("no model list was removed"), "{said}");
 }
 
 /// Counted, without failing a member whose reply was published.
@@ -9538,7 +10319,7 @@ fn a_failed_flush_does_not_lock_out_the_drafts_after_it() {
                     "content": "Let me think about this. ".repeat(400),
                     "tool_calls":[{"id":"c1","function":{"name":"search",
                                    "arguments":"{\"query\":\"q\"}"}}]}}],
-                    "usage":{}})
+                    "usage":{"cost":0.001}})
                 .to_string(),
             )
         }
@@ -9618,6 +10399,7 @@ fn an_unfinished_turn_never_inherits_a_later_turns_completion() {
         )
     }));
     let dir = TempDir::new().unwrap();
+    priced(dir.path(), "{}", &["a/one", "b/two"]);
     let out = bx("openai", port, dir.path())
         .args(["council", "SUBJECT", "--via", "openai", "-m", "a/one,b/two"])
         .args(["--progress", "false", "--concurrency", "1", "--out"])
@@ -9636,20 +10418,13 @@ fn an_unfinished_turn_never_inherits_a_later_turns_completion() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn a_task_file_that_is_not_a_regular_file_is_refused_rather_than_waited_on() {
     let (port, _) = serve(mock(|_| reply(&prose())));
     let dir = TempDir::new().unwrap();
     let tasks = dir.path().join("brave-search/council");
     std::fs::create_dir_all(&tasks).unwrap();
-    assert!(
-        Command::new("mkfifo")
-            .arg(tasks.join("wedge.md"))
-            .status()
-            .is_ok_and(|s| s.success()),
-        "mkfifo is required for this test"
-    );
+    mkfifo(&tasks.join("wedge.md"));
     // No reader is ever attached to the FIFO, so a blocking open never returns.
     let mut child = bx("openrouter", port, dir.path())
         .args(["council", "SUBJECT", "--via", "openrouter"])
@@ -9746,8 +10521,8 @@ fn doctor_lists_the_panels_that_would_actually_run() {
         named("default")["members"],
         serde_json::json!(["mine/one", "mine/two"])
     );
-    // `default_panel` agrees with `panels`.
-    let ran: Vec<&str> = v["default_panel"]
+    // `panel` agrees with `panels`.
+    let ran: Vec<&str> = v["panel"]
         .as_array()
         .unwrap()
         .iter()
@@ -9756,20 +10531,18 @@ fn doctor_lists_the_panels_that_would_actually_run() {
     assert_eq!(ran, ["mine/one", "mine/two"], "{v}");
     assert!(named("fast")["members"].as_array().unwrap().len() > 1);
     assert_eq!(named("mine")["members"], serde_json::json!(["mine/three"]));
-    // The alias of a shadowed built-in still names it: `@sota` is `@default`, whatever it holds.
-    assert_eq!(named("default")["also"], serde_json::json!(["sota"]));
+    // A panel has one name.
+    assert!(named("default").get("also").is_none(), "{v}");
     // A shadowed built-in keeps its position; a config-only panel is appended.
     assert_eq!(panels[0]["name"], "default", "{v}");
     assert_eq!(panels.last().unwrap()["name"], "mine", "{v}");
 }
 
-#[cfg(unix)]
 #[test]
 fn ls_on_an_unreadable_state_root_says_so_rather_than_no_runs() {
     use std::os::unix::fs::PermissionsExt;
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
-        return; // root reads any directory
+    if !modes_bind() {
+        return;
     }
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("bx").join("council");
@@ -9909,7 +10682,7 @@ fn a_computed_price_missing_a_rounds_tokens_is_published_as_a_floor() {
     }));
     let r = council_rated(
         port,
-        r#"{"rates": {"claude-opus-5-5": [5.0, 25.0]}}"#,
+        r#"{"rates": {"claude-opus-5-5": [5.0, 25.0], "b/two": [1, 2]}}"#,
         &["--concurrency", "1"],
     );
     let m = r.manifest();
@@ -9940,9 +10713,9 @@ fn the_short_help_is_a_summary_and_the_long_one_carries_the_detail() {
         assert!(short.contains(flag), "{flag} is missing from -h");
     }
     for detail in [
-        "council.json is not redirected",
-        "overshoot is up to one in-flight round",
-        "no Brave key is needed",
+        "--config does not redirect it",
+        "one request or one search per member in flight",
+        "no Brave Search API key is needed",
         "history.jsonl stays in the state directory",
     ] {
         assert!(long.contains(detail), "--help dropped: {detail}");
@@ -9965,7 +10738,10 @@ fn the_short_help_is_a_summary_and_the_long_one_carries_the_detail() {
         }
         l.chars().count()
     };
-    if let Some(over) = short.lines().find(|l| measure(l) > 100) {
+    // Three global flags keep the long text every other command shows.
+    const GLOBAL: &[&str] = &["--api-key <", "--extra <", "--endpoint <"];
+    let global = |l: &str| GLOBAL.iter().any(|g| l.contains(g));
+    if let Some(over) = short.lines().find(|l| measure(l) > 100 && !global(l)) {
         panic!("-h has a {}-column summary: {over}", measure(over));
     }
     // Named, so a regression says which row.
@@ -10003,7 +10779,7 @@ fn a_clipped_history_window_says_it_dropped_rows() {
         .flat_map(|i| {
             [("a/one", 1.0), ("b/two", 2.0)].map(move |(m, c)| {
                 format!(
-                    r#"{{"run":"r{i}","dir":"/x","model":"{m}","cost_usd":{c},"cost_source":"reported"}}"#
+                    r#"{{"run":"r{i}","dir":"/x","task":"ask","model":"{m}","cost_usd":{c},"cost_source":"reported"}}"#
                 )
             })
         })
@@ -10042,7 +10818,7 @@ fn a_clipped_history_window_says_it_dropped_rows() {
         .lines()
         .find(|l| l.starts_with("observed"))
         .expect("the text form must carry the observed table too");
-    assert!(line.contains("past the read cap"), "{line}");
+    assert!(line.contains("older rows were not read"), "{line}");
 }
 
 #[test]
@@ -10407,12 +11183,12 @@ fn one_model_named_once_is_allowed_but_a_collapsed_panel_is_not() {
     assert_eq!(m["members"][0]["status"], "delivered", "{m}");
     assert!(!seen.lock().unwrap().is_empty(), "the member must have run");
 
-    // A literal repeat: `panel_slugs` dedups before the transport check, so refused there.
+    // A literal repeat.
     let (port_dup, seen_dup) = serve(mock(|_| reply(&prose())));
     let literal = council(port_dup, &["-m", "a/one,a/one", "--progress", "false"]);
     assert_eq!(literal.code(), 2, "{}", literal.stderr());
     assert!(
-        literal.stderr().contains("name one model"),
+        literal.stderr().contains("are one model"),
         "{}",
         literal.stderr()
     );
@@ -10628,7 +11404,7 @@ fn a_ceiling_reached_with_nothing_in_hand_still_reports_the_ceiling() {
     assert_eq!(x["finish_reason"], "length", "{m}");
     assert_ne!(x["status"], "delivered", "{m}");
     let e = x["error"].as_str().unwrap_or_default();
-    assert!(e.contains("output ceiling"), "names no lever: {e}");
+    assert!(e.contains("output limit"), "names no lever: {e}");
 
     // The input side: Anthropic's own `stop_reason`.
     let (port, _) = serve(mock(|_| {
@@ -10641,6 +11417,7 @@ fn a_ceiling_reached_with_nothing_in_hand_still_reports_the_ceiling() {
         )
     }));
     let dir = TempDir::new().unwrap();
+    priced(dir.path(), "{}", &["a/one", "b/two"]);
     let out = bx("anthropic", port, dir.path())
         .args(["council", "SUBJECT", "--via", "anthropic"])
         .args(["-m", "a/one,b/two", "--progress", "false", "--out"])
@@ -10758,7 +11535,7 @@ fn a_successful_regeneration_displaces_a_longer_discarded_draft() {
                 200,
                 serde_json::json!({"choices": [{"finish_reason": "error",
                     "message": {"content": "a long discarded finding. ".repeat(120)}}],
-                    "usage": {}})
+                    "usage": {"cost": 0.001}})
                 .to_string(),
             );
         }
@@ -10767,7 +11544,7 @@ fn a_successful_regeneration_displaces_a_longer_discarded_draft() {
             serde_json::json!({"choices": [{"finish_reason": "tool_calls", "message": {
                 "content": prose(), "tool_calls": [{"id": "c1", "function":
                     {"name": "search", "arguments": "{\"query\":\"q\"}"}}]}}],
-                "usage": {}})
+                "usage": {"cost": 0.001}})
             .to_string(),
         )
     }));
@@ -11055,7 +11832,7 @@ fn a_sub_command_that_takes_no_run_refuses_one_rather_than_ignoring_it() {
         assert_eq!(p.status.code(), Some(2), "{spelling:?}");
         let e = String::from_utf8_lossy(&p.stderr);
         assert!(
-            e.contains("takes no run, by either spelling"),
+            e.contains("takes no run, as an argument or with --out"),
             "{spelling:?}: {e}"
         );
         assert!(
@@ -11074,7 +11851,7 @@ fn a_sub_command_that_takes_no_run_refuses_one_rather_than_ignoring_it() {
     );
 
     // `set-key` is safe here: the refusal precedes dispatch, which its first outputs would prove.
-    for w in ["ls", "tasks", "doctor", "models", "set-key"] {
+    for w in ["ls", "tasks", "doctor", "set-key"] {
         for spelling in [
             vec![w, "20260101-120000-aaaaaa"],
             vec![w, "--out", "20260101-120000-aaaaaa"],
@@ -11082,7 +11859,10 @@ fn a_sub_command_that_takes_no_run_refuses_one_rather_than_ignoring_it() {
             let out = call(&spelling);
             assert_eq!(out.status.code(), Some(2), "{spelling:?} accepted a run");
             let e = String::from_utf8_lossy(&out.stderr);
-            assert!(e.contains("takes no run, by either spelling"), "{e}");
+            assert!(
+                e.contains("takes no run, as an argument or with --out"),
+                "{e}"
+            );
             assert!(
                 !e.contains("Keys are saved to") && !e.contains("needs a terminal"),
                 "the refusal ran after dispatch: {e}"
@@ -11132,6 +11912,8 @@ fn a_short_answer_does_not_evict_a_long_paid_scratchpad_from_disk() {
     // The preamble wins selection, or step 6's re-prompt never fires.
     let published = r.read("00-a_one.md");
     assert!(published.contains("Let me check"), "{published}");
+    // It was on disk as a draft while the run went on; the final write replaced that.
+    assert!(!published.contains("— DRAFT"), "{published}");
 
     // Retention is not selection: the partial never shrinks, and outlives a shorter reply.
     let partial = r.dir.path().join("run").join("00-a_one.md.partial");
@@ -11140,6 +11922,13 @@ fn a_short_answer_does_not_evict_a_long_paid_scratchpad_from_disk() {
         kept.contains("paid thinking."),
         "60,000 paid characters were evicted by a 30-character preamble; kept {} bytes",
         kept.len()
+    );
+    // The manifest names it, apart from the reply.
+    let one = &r.manifest()["members"][0];
+    assert!(str_of(&one["file"]).ends_with("00-a_one.md"), "{one}");
+    assert!(
+        str_of(&one["draft_file"]).ends_with("00-a_one.md.partial"),
+        "{one}"
     );
 
     assert!(
@@ -11171,6 +11960,8 @@ fn an_ordinary_run_still_removes_its_partial() {
         "a finished reply left its partial behind"
     );
     assert!(!r.stderr().contains(".md.partial"), "{}", r.stderr());
+    let one = &r.manifest()["members"][0];
+    assert!(one.get("draft_file").is_none(), "{one}");
 }
 
 /// Retention compares the scrubbed body, not the raw character count.
@@ -11193,13 +11984,13 @@ fn a_reply_the_scrubber_shortens_still_removes_its_partial() {
         "a reply the scrubber shortened left a duplicate partial behind"
     );
     assert!(
-        !r.stderr().contains("holds paid text"),
+        !r.stderr().contains("holds text the reply does not"),
         "a duplicate was announced as unpublished text: {}",
         r.stderr()
     );
 }
 
-/// Nor through a directory or FIFO: a planted `/proc/self/environ` link would publish every key.
+/// Nor through a directory or FIFO: a planted link would publish any file the user can read.
 #[test]
 fn findings_never_reads_a_member_file_through_a_link() {
     let dir = TempDir::new().unwrap();
@@ -11212,25 +12003,19 @@ fn findings_never_reads_a_member_file_through_a_link() {
     std::fs::write(run.join("brief.md"), "subject").unwrap();
     // One real reply, so the command does not refuse outright.
     std::fs::write(run.join("00-a_one.md"), "## A. ANSWER\nreal\n").unwrap();
+    // Reply-shaped and outside the run, so a link that is followed shows on every platform.
+    let outside = dir.path().join("outside.md");
+    std::fs::write(&outside, "## A. ANSWER\nOUTSIDE-THE-RUN\n").unwrap();
+    std::os::unix::fs::symlink(&outside, run.join("09-linked.md")).unwrap();
     // The FIFOs hang a check done by `stat` or at `open`; `findings` has no deadline of its own.
-    std::os::unix::fs::symlink("/proc/self/environ", run.join("09-environ.md")).unwrap();
-    std::os::unix::fs::symlink("/etc/passwd", run.join("08-passwd.md")).unwrap();
     std::fs::create_dir(run.join("07-dir.md")).unwrap();
     let fifo = run.join("06-fifo.md");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("mkfifo")
-            .success()
-    );
+    mkfifo(&fifo);
     std::os::unix::fs::symlink(&fifo, run.join("05-tofifo.md")).unwrap();
 
     // Polled, so a blocking open fails here rather than hanging the suite.
     let mut child = bx_in(dir.path())
         .args(["council", "findings", "20260101-120000-aaaaaa"])
-        .env("OPENROUTER_API_KEY", "sk-or-v1-CANARYVALUE")
-        .env("BRAVE_SEARCH_API_KEY", "BSAtestkey000")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -11246,12 +12031,8 @@ fn findings_never_reads_a_member_file_through_a_link() {
     let out = finish(child);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        !stdout.contains("CANARYVALUE"),
-        "a symlinked member file put a credential on stdout"
-    );
-    assert!(
-        !stdout.contains("root:"),
-        "a symlink escaped the run directory"
+        !stdout.contains("OUTSIDE-THE-RUN"),
+        "a symlink escaped the run directory: {stdout}"
     );
     let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["members"].as_array().unwrap().len(), 1, "{v}");
@@ -11276,21 +12057,17 @@ fn findings_never_reads_a_manifest_named_file_through_a_link() {
     std::fs::create_dir_all(&run).unwrap();
     std::fs::write(run.join("brief.md"), "subject").unwrap();
     std::fs::write(run.join("00-a_one.md"), "## A. ANSWER\nreal\n").unwrap();
-    std::os::unix::fs::symlink("/proc/self/environ", run.join("01-environ.md")).unwrap();
+    let outside = dir.path().join("outside.md");
+    std::fs::write(&outside, "## A. ANSWER\nOUTSIDE-THE-RUN\n").unwrap();
+    std::os::unix::fs::symlink(&outside, run.join("01-linked.md")).unwrap();
     let fifo = run.join("02-fifo.md");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("mkfifo")
-            .success()
-    );
+    mkfifo(&fifo);
     // Undecodable is not refused: it is paid work on disk, so the row still names it.
     std::fs::write(run.join("03-raw.md"), [0xff, 0xfe, b'x']).unwrap();
     std::fs::write(
         run.join("manifest.json"),
         r#"{"task":"t","members":[{"model":"a/one","status":"delivered","file":"00-a_one.md"},
-            {"model":"b/two","status":"delivered","file":"01-environ.md"},
+            {"model":"b/two","status":"delivered","file":"01-linked.md"},
             {"model":"c/three","status":"delivered","file":"02-fifo.md"},
             {"model":"d/four","status":"delivered","file":"03-raw.md"}]}"#,
     )
@@ -11299,8 +12076,6 @@ fn findings_never_reads_a_manifest_named_file_through_a_link() {
     // Polled, so a blocking open fails here rather than hanging the suite.
     let mut child = bx_in(dir.path())
         .args(["council", "findings", "20260101-120000-aaaaaa"])
-        .env("OPENROUTER_API_KEY", "sk-or-v1-CANARYVALUE")
-        .env("BRAVE_SEARCH_API_KEY", "BSAtestkey000")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -11316,8 +12091,8 @@ fn findings_never_reads_a_manifest_named_file_through_a_link() {
     let out = finish(child);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        !stdout.contains("CANARYVALUE"),
-        "a manifest named a link and the row published a credential: {stdout}"
+        !stdout.contains("OUTSIDE-THE-RUN"),
+        "a manifest named a link and the row published its target: {stdout}"
     );
     // Rows stay, but a refused one names no path, or the caller would open it instead.
     let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -11340,7 +12115,6 @@ fn findings_never_reads_a_manifest_named_file_through_a_link() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn ls_is_not_hung_by_a_run_whose_brief_is_not_a_file() {
     let dir = TempDir::new().unwrap();
@@ -11350,13 +12124,7 @@ fn ls_is_not_hung_by_a_run_whose_brief_is_not_a_file() {
     std::fs::create_dir_all(&good).unwrap();
     std::fs::create_dir_all(&bad).unwrap();
     std::fs::write(good.join("brief.md"), "subject").unwrap();
-    assert!(
-        Command::new("mkfifo")
-            .arg(bad.join("brief.md"))
-            .status()
-            .expect("mkfifo")
-            .success()
-    );
+    mkfifo(&bad.join("brief.md"));
 
     // Polled, so a blocking open fails here rather than hanging the suite.
     let mut child = bx_in(dir.path())
@@ -11566,19 +12334,17 @@ fn prune_names_old_unfinished_runs_it_keeps() {
     );
     let text = String::from_utf8(prune("text")).unwrap();
     assert!(
-        text.contains("kept 20260101-120000-aaaaaa: unfinished, holds paid output"),
+        text.contains("kept 20260101-120000-aaaaaa: unfinished, holds reply files"),
         "{text}"
     );
     assert!(run.exists());
 }
 
-#[cfg(unix)]
 #[test]
 fn a_run_whose_reply_scan_fails_is_kept_by_prune() {
     use std::os::unix::fs::PermissionsExt;
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
-        return; // root reads any directory
+    if !modes_bind() {
+        return;
     }
     let dir = TempDir::new().unwrap();
     let run = dir.path().join("bx/council/20260101-120000-aaaaaa");
@@ -11669,7 +12435,6 @@ fn prune_judges_paid_output_by_shape_not_by_the_alphabet_findings_displays() {
 }
 
 /// Backdates `p`'s mtime by `days`.
-#[cfg(unix)]
 fn age_by_days(p: &std::path::Path, days: i64) {
     let f = std::fs::File::options().write(true).open(p).unwrap();
     f.set_times(std::fs::FileTimes::new().set_modified(when_days(days)))
@@ -11677,7 +12442,6 @@ fn age_by_days(p: &std::path::Path, days: i64) {
 }
 
 /// `days` before now, or after it when negative.
-#[cfg(unix)]
 fn when_days(days: i64) -> std::time::SystemTime {
     let d = std::time::Duration::from_secs(days.unsigned_abs() * 86_400);
     if days < 0 {
@@ -11687,7 +12451,6 @@ fn when_days(days: i64) -> std::time::SystemTime {
     }
 }
 
-#[cfg(unix)]
 fn prune_json(state: &std::path::Path, extra: &[&str]) -> (Option<i32>, serde_json::Value) {
     let out = bx_in(state)
         .args(["council", "prune"])
@@ -11704,7 +12467,6 @@ fn prune_json(state: &std::path::Path, extra: &[&str]) -> (Option<i32>, serde_js
 }
 
 /// The canaries sit outside the state root, where only a walk that follows links reaches them.
-#[cfg(unix)]
 #[test]
 fn prune_unlinks_only_inside_the_run_it_removes() {
     let dir = TempDir::new().unwrap();
@@ -11748,7 +12510,6 @@ fn prune_unlinks_only_inside_the_run_it_removes() {
 
 /// A lock older than any run keeps nothing. `--dry-run` takes no lock: one would move a
 /// brief-less run's age, its directory mtime.
-#[cfg(unix)]
 #[test]
 fn prune_never_removes_a_run_that_holds_its_lock() {
     let dir = TempDir::new().unwrap();
@@ -11813,11 +12574,9 @@ fn prune_never_removes_a_run_that_holds_its_lock() {
 }
 
 /// Above any `pid_max`, so no process ever has it.
-#[cfg(unix)]
 const DEAD_PID_LOCK: &str = "pid 2147483647 at 2026-01-01T00:00:00Z\n";
 
 /// An aged run with an aged lock, as a clock jump or a crash leaves it.
-#[cfg(unix)]
 fn aged_locked_run(state: &std::path::Path, id: &str, lock: &str) -> std::path::PathBuf {
     let run = state.join("bx/council").join(id);
     std::fs::create_dir_all(&run).unwrap();
@@ -11830,7 +12589,6 @@ fn aged_locked_run(state: &std::path::Path, id: &str, lock: &str) -> std::path::
 
 /// A clock that jumps ages a live run's lock; the lock the run still holds decides. Released,
 /// the same run is removed.
-#[cfg(unix)]
 #[test]
 fn prune_keeps_a_run_whose_aged_lock_is_still_held() {
     let dir = TempDir::new().unwrap();
@@ -11854,12 +12612,14 @@ fn prune_keeps_a_run_whose_aged_lock_is_still_held() {
         assert!(run.exists(), "{extra:?} removed a live run: {v}");
     }
     drop(holder);
-    let (_, v) = prune_json(dir.path(), &[]);
-    assert!(!run.exists(), "a released lock still kept the run: {v}");
+    // Polled: a child another test is spawning holds a copy of the lock until it execs.
+    wait_until("a released lock to stop keeping the run", || {
+        prune_json(dir.path(), &[]);
+        !run.exists()
+    });
 }
 
 /// A clock that jumps ages a live run's lock; the pid it names still decides.
-#[cfg(unix)]
 #[test]
 fn prune_keeps_a_run_whose_aged_lock_names_a_live_pid() {
     let dir = TempDir::new().unwrap();
@@ -11891,7 +12651,6 @@ fn prune_keeps_a_run_whose_aged_lock_names_a_live_pid() {
 
 /// A lock its writer held is judged by the lock, not the pid: a crashed run's pid may name a live
 /// process since. Ours is always live, and the run still goes.
-#[cfg(unix)]
 #[test]
 fn an_aged_unheld_lock_its_writer_held_is_pruned_whatever_its_pid() {
     let dir = TempDir::new().unwrap();
@@ -11907,7 +12666,6 @@ fn an_aged_unheld_lock_its_writer_held_is_pruned_whatever_its_pid() {
 
 /// Only a real writer proves it holds its lock for the whole run, and that the kernel drops it
 /// however the run dies.
-#[cfg(unix)]
 #[test]
 fn a_crashed_writer_releases_its_lock() {
     let port = drip_server(std::time::Duration::ZERO);
@@ -11968,34 +12726,124 @@ fn a_crashed_writer_releases_its_lock() {
     );
 }
 
-/// A lock planted as a FIFO is judged without blocking, read-write opens never wait for a peer,
-/// and, naming no pid, it reads as a dead run's, as before runs held their lock.
-#[cfg(unix)]
-#[test]
-fn an_aged_lock_that_is_a_fifo_is_judged_without_hanging() {
-    let dir = TempDir::new().unwrap();
-    let run = dir.path().join("bx/council/20260101-120000-aaaaaa");
-    std::fs::create_dir_all(&run).unwrap();
-    std::fs::write(run.join("brief.md"), "b").unwrap();
-    age_by_days(&run.join("brief.md"), 31);
-    let lock = run.join(".council-lock");
-    let c = std::ffi::CString::new(lock.to_str().unwrap()).unwrap();
-    // SAFETY: a valid C string; mkfifo only creates the node.
-    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-    std::fs::File::options()
-        .read(true)
-        .write(true)
-        .open(&lock)
+/// Backdates `p` itself by `days`, without opening it: a link, a FIFO or an unreadable file.
+fn age_unopened(p: &std::path::Path, days: i64) {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+    let secs = when_days(days)
+        .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .set_times(std::fs::FileTimes::new().set_modified(when_days(31)))
-        .unwrap();
-    let (code, v) = prune_json(dir.path(), &[]);
-    assert_eq!(code, Some(0), "{v}");
-    assert!(!run.exists(), "{v}");
+        .as_secs();
+    // SAFETY: zero is a valid `timespec`; the path is a valid C string.
+    let done = unsafe {
+        let mut times: [libc::timespec; 2] = std::mem::zeroed();
+        times[0].tv_nsec = libc::UTIME_OMIT;
+        times[1].tv_sec = secs as libc::time_t;
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// The lock state table for `prune`, on aged finished runs. A lock is a dead holder's only on
+/// proof: its text says `locked` and nobody holds it, or the pid it names is gone. Every other
+/// state keeps the run, unread links and FIFOs included, and a young lock is never probed. The
+/// dry run agrees with the real one and changes nothing.
+#[test]
+fn prune_judges_every_lock_state_and_the_dry_run_agrees() {
+    const DEAD: [&str; 3] = ["absent", "unheld-locked-own-pid", "unheld-dead-pid"];
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("bx/council");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("victim"), lock_text(false, true)).unwrap();
+    let aged_run = |n: usize| {
+        let run = root.join(format!("20260101-1200{n:02}-aaaaaa"));
+        std::fs::create_dir(&run).unwrap();
+        std::fs::write(run.join("manifest.json"), "{}").unwrap();
+        std::fs::write(run.join("brief.md"), "b").unwrap();
+        age_by_days(&run.join("brief.md"), 31);
+        run
+    };
+    let mut held = Vec::new();
+    let mut runs = vec![("absent", aged_run(0)), ("young", aged_run(1))];
+    std::fs::write(runs[1].1.join(".council-lock"), lock_text(false, true)).unwrap();
+    // Root reads through mode 000 and finds a dead holder's lock.
+    let binds = modes_bind();
+    let states = LOCK_STATES
+        .into_iter()
+        .filter(|(state, _)| binds || *state != "mode-000");
+    for (n, (state, plant)) in states.enumerate() {
+        let run = aged_run(n + 2);
+        held.push(plant(&run.join(".council-lock")));
+        age_unopened(&run.join(".council-lock"), 31);
+        runs.push((state, run));
+    }
+    let id = |run: &std::path::Path| run.file_name().unwrap().to_str().unwrap().to_string();
+    let before: Vec<_> = runs.iter().map(|(_, run)| snapshot(run)).collect();
+    for extra in [&["--dry-run"][..], &[]] {
+        let (code, v) = prune_json(dir.path(), extra);
+        assert_eq!(code, Some(0), "{v}");
+        for ((state, run), before) in runs.iter().zip(&before) {
+            let listed = |key: &str, field: Option<&str>| {
+                v[key]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| field.map_or(e, |f| &e[f]).as_str() == Some(id(run).as_str()))
+            };
+            let dead = DEAD.contains(state);
+            assert_eq!(
+                listed("removed", Some("run")),
+                dead,
+                "{state} {extra:?}: {v}"
+            );
+            assert_eq!(listed("locked", None), !dead, "{state} {extra:?}: {v}");
+            if dead && extra.is_empty() {
+                assert!(!run.exists(), "{state}: {v}");
+            } else {
+                assert_eq!(&snapshot(run), before, "{state} {extra:?}: {v}");
+            }
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("victim")).unwrap(),
+        lock_text(false, true)
+    );
+}
+
+/// Two prunes at once on runs neither can lock (each has a dead holder's lock): the one that
+/// finds a run already gone has not failed.
+#[test]
+fn two_prunes_at_once_both_succeed() {
+    let dir = TempDir::new().unwrap();
+    // Small runs, and many: the window is one run's removal, so a large run hides it.
+    for n in 0..1500 {
+        let id = format!("20260101-{n:06}-aaaaaa");
+        let run = aged_locked_run(dir.path(), &id, &lock_text(false, true));
+        std::fs::write(run.join("manifest.json"), "{}").unwrap();
+    }
+    let prune = || {
+        bx_in(dir.path())
+            .args(["council", "prune"])
+            .spawn()
+            .unwrap()
+    };
+    // Both read at once: the one holding the state root would otherwise block on a full pipe
+    // while the other waits for it.
+    let both = [prune(), prune()].map(|c| thread::spawn(move || finish(c)));
+    for out in both.map(|t| t.join().unwrap()) {
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", v["failed"]);
+    }
+    let left = std::fs::read_dir(dir.path().join("bx/council")).unwrap();
+    assert_eq!(left.count(), 0);
 }
 
 /// By lstat, never by content: anything but a regular file keeps an old run's reply.
-#[cfg(unix)]
 #[test]
 fn prune_judges_the_manifest_as_a_file_or_not_at_all() {
     use std::os::unix::fs::PermissionsExt;
@@ -12051,13 +12899,7 @@ fn prune_judges_the_manifest_as_a_file_or_not_at_all() {
                 std::os::unix::fs::symlink(run.join("never-written.json"), &p).unwrap();
             }
             Plant::Dir => std::fs::create_dir(&p).unwrap(),
-            Plant::Fifo => assert!(
-                std::process::Command::new("mkfifo")
-                    .arg(&p)
-                    .status()
-                    .is_ok_and(|s| s.success()),
-                "mkfifo is required for this test"
-            ),
+            Plant::Fifo => mkfifo(&p),
             Plant::Mode000 => {
                 std::fs::write(&p, r#"{"done":1,"total":4}"#).unwrap();
                 std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -12097,7 +12939,6 @@ fn prune_judges_the_manifest_as_a_file_or_not_at_all() {
 }
 
 /// A link, directory or FIFO there is ignored, and a future mtime reads young.
-#[cfg(unix)]
 #[test]
 fn prune_cannot_age_a_run_whose_brief_is_not_a_plain_file() {
     #[derive(Debug, Clone, Copy)]
@@ -12160,13 +13001,7 @@ fn prune_cannot_age_a_run_whose_brief_is_not_a_plain_file() {
                     .unwrap();
             }
             Brief::Fifo => {
-                assert!(
-                    std::process::Command::new("mkfifo")
-                        .arg(&p)
-                        .status()
-                        .is_ok_and(|s| s.success()),
-                    "mkfifo is required for this test"
-                );
+                mkfifo(&p);
                 assert!(
                     std::process::Command::new("touch")
                         .arg("-r")
@@ -12215,7 +13050,6 @@ fn prune_cannot_age_a_run_whose_brief_is_not_a_plain_file() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn prune_skips_a_run_directory_that_is_itself_a_symlink() {
     let dir = TempDir::new().unwrap();
@@ -12254,10 +13088,12 @@ fn prune_skips_a_run_directory_that_is_itself_a_symlink() {
 }
 
 /// `remove_dir_all` stops at the first entry it cannot unlink, so a partial failure exits 2.
-#[cfg(unix)]
 #[test]
 fn a_prune_that_fails_part_way_names_what_it_destroyed() {
     use std::os::unix::fs::PermissionsExt;
+    if !modes_bind() {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("bx").join("council");
     let run = root.join("20260101-120000-aaaaaa");
@@ -12310,7 +13146,7 @@ fn a_prune_that_fails_part_way_names_what_it_destroyed() {
     } else {
         assert!(
             warn.contains(&format!(
-                "{} of its {} entries were destroyed",
+                "{} of its {} entries were removed",
                 doomed.len(),
                 order.len()
             )),
@@ -12521,6 +13357,9 @@ fn a_manifest_that_lists_zero_members_is_still_a_run() {
 /// refuses for another reason and hides the bug.
 #[test]
 fn an_unreadable_manifest_is_refused_rather_than_read_as_absent() {
+    if !modes_bind() {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let run = dir
         .path()
@@ -12532,14 +13371,6 @@ fn an_unreadable_manifest_is_refused_rather_than_read_as_absent() {
     std::fs::write(run.join("00-a_one.md"), "## A. X\nx\n").unwrap();
     std::fs::write(run.join("manifest.json"), r#"{"task":"t","members":[]}"#).unwrap();
     std::fs::set_permissions(&run, std::os::unix::fs::PermissionsExt::from_mode(0o444)).unwrap();
-    // Root ignores the mode.
-    let denied = std::fs::symlink_metadata(run.join("manifest.json")).is_err();
-    if !denied {
-        std::fs::set_permissions(&run, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
-        eprintln!("skipped: this process can stat inside a 0o444 directory (root?)");
-        return;
-    }
     let out = bx_in(dir.path())
         .args(["council", "findings", "20260101-120000-aaaaaa"])
         .env("BRAVE_SEARCH_API_KEY", "BSAtestkey000")
@@ -12549,7 +13380,7 @@ fn an_unreadable_manifest_is_refused_rather_than_read_as_absent() {
     let e = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_eq!(out.status.code(), Some(2), "{e}");
     assert!(e.contains("manifest.json"), "{e}");
-    assert!(!e.contains("not a readable run"), "{e}");
+    assert!(!e.contains("for findings to read"), "{e}");
     assert!(
         !String::from_utf8_lossy(&out.stdout).contains("\"phase\""),
         "an unreadable manifest was published as a killed run"
@@ -12729,30 +13560,53 @@ fn a_malformed_manifest_is_an_error_and_not_a_missing_one() {
     );
 }
 
-/// `--max-usd=-0.0` publishes as `0.0`. Asserted on the text: `json!(-0.0) == json!(0.0)`.
+// No flag and no `max_usd`: $10 in the manifest, `status.json` and both dry runs. Then
+// council.json's value over the default, and the flag over both. Both dry runs say by how much a
+// run can exceed the limit, and count the OpenRouter member as unrated.
 #[test]
-fn one_resolution_of_the_cap_reaches_every_artifact_that_names_it() {
+fn the_default_spending_limit_reaches_every_artifact_a_typed_one_does() {
     let (port, _) = serve(mock(|_| reply(&prose())));
-    let r = council(
-        port,
-        &["-m", "a/one,b/two", "--progress", "false", "--max-usd=-0.0"],
-    );
-    let m = r.manifest();
-    assert_eq!(
-        serde_json::to_string(&m["cost"]["max_usd"]).unwrap(),
-        "0.0",
-        "the manifest published a cap nobody typed: {m}"
-    );
+    let r = council(port, &["-m", "a/one,b/two", "--progress", "false"]);
+    assert_eq!(r.manifest()["cost"]["max_usd"], 10.0);
     let status = r.read("status.json");
-    assert!(
-        status.contains("\"max_usd\":0.0"),
-        "status.json disagrees with the manifest: {status}"
-    );
-    // Enforced too: a $0 cap stops every member before its first round.
-    for x in m["members"].as_array().unwrap() {
-        assert_eq!(x["reason"], "max_usd", "{m}");
-        assert_eq!(x["rounds"], 0, "a round was bought under a $0 cap: {m}");
+    assert!(status.contains("\"max_usd\":10.0"), "{status}");
+
+    let dry = |config: &str, extra: &[&str]| {
+        let dir = TempDir::new().unwrap();
+        priced(dir.path(), config, &[]);
+        let out = bx("openrouter", port, dir.path())
+            .args(["council", "SUBJECT", "--via", "openrouter", "-m", "a/one"])
+            .arg("--dry-run")
+            .args(extra)
+            .bounded_output();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let limit = |config: &str, extra: &[&str]| {
+        serde_json::from_str::<serde_json::Value>(&dry(config, extra)).unwrap()["cost"]["max_usd"]
+            .clone()
+    };
+    assert_eq!(limit("{}", &[]), 10.0);
+    assert_eq!(limit(r#"{"max_usd": 3}"#, &[]), 3.0);
+    assert_eq!(limit(r#"{"max_usd": 3}"#, &["--max-usd", "4"]), 4.0);
+    const EXCESS: &str = "by one request or one search for each member running at that moment";
+    let text = dry("{}", &["--format", "text"]);
+    for said in [
+        "limit    --max-usd $10, checked before every request and every search; a run can exceed",
+        EXCESS,
+        "over 0 rated member(s); model cost of 1 unrated member(s) is left out",
+    ] {
+        assert!(text.contains(said), "{said}: {text}");
     }
+    let cost = serde_json::from_str::<serde_json::Value>(&dry("{}", &[])).unwrap()["cost"].take();
+    assert_eq!(
+        (&cost["rated_members"], &cost["unrated_members"]),
+        (&0.into(), &1.into())
+    );
+    let note = cost["note"].as_str().unwrap();
+    assert!(
+        note.contains(EXCESS) && note.contains("an unrated member is left out"),
+        "{note}"
+    );
 }
 
 /// Only `publish` sets `answered`; the step and spend caps return before it, labelled by the
@@ -12827,4 +13681,2578 @@ fn the_sandbox_drops_every_key_a_leaking_parent_hands_down() {
     for k in keys {
         assert_eq!(k["set"], false, "a parent's key reached the child: {k}");
     }
+}
+
+/// A mock that writes its own bytes: `answer` gets the socket of each inference or search
+/// request. Returns the port and the inference request bodies.
+fn socket_server(
+    answer: impl Fn(&mut std::net::TcpStream, &str, &str) + Send + Sync + 'static,
+) -> (u16, Recorded) {
+    let listener = bind();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Recorded::default();
+    let (recorded, answer) = (Arc::clone(&seen), Arc::new(answer));
+    thread::spawn(move || {
+        for sock in listener.incoming().flatten() {
+            let (recorded, answer) = (Arc::clone(&recorded), Arc::clone(&answer));
+            thread::spawn(move || {
+                let mut sock = sock;
+                let Some((path, body)) = read_request(&mut sock) else {
+                    return;
+                };
+                if is_free_probe(&path) {
+                    let _ = sock.write_all(http(200, r#"{"data":{}}"#, 0).as_bytes());
+                    return;
+                }
+                if !path.contains("/llm/context") {
+                    recorded.lock().unwrap().push(body.clone());
+                }
+                answer(&mut sock, &path, &body);
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// One HTTP response whose `Content-Length` promises `extra` bytes the body does not have.
+fn http(status: u16, body: &str, extra: usize) -> String {
+    format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len() + extra
+    )
+}
+
+/// Holds a socket open until `bx` closes its end.
+fn until_closed(sock: &mut std::net::TcpStream) {
+    let _ = sock.read(&mut [0u8; 1]);
+}
+
+/// A rated two-member panel run one member at a time, so the second sees the first's charges.
+fn council_rated_in_turn(port: u16, rate: &str, args: &[&str]) -> Run {
+    let cfg = format!(r#"{{"rates":{{"anthropic/claude-opus-5.5":{rate},"b/two":{rate}}}}}"#);
+    let mut all = vec!["--concurrency", "1"];
+    all.extend_from_slice(args);
+    council_rated(port, &cfg, &all)
+}
+
+/// A provider error whose body is complete and whose read our clock cuts: the salvaged text is
+/// long enough to publish, and must stay a draft.
+#[test]
+fn text_salvaged_from_a_provider_error_is_never_delivered_when_the_clock_cuts_the_read() {
+    let body = serde_json::json!({
+        "choices": [{"error": {"message": "bad prompt",
+                               "metadata": {"error_type": "invalid_prompt"}},
+                     "message": {"content": prose()}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 300, "cost": 0.01}
+    })
+    .to_string();
+    let (port, _) = socket_server(move |sock, _, _| {
+        let _ = sock.write_all(http(200, &body, 1).as_bytes());
+        until_closed(sock);
+    });
+    let r = council(
+        port,
+        &["-m", "a/one", "--max-seconds", "3", "--progress", "false"],
+    );
+    let m = &r.manifest()["members"][0];
+    assert_eq!(m["status"], "rejected", "{m}");
+    assert_eq!(m["reason"], "budget", "{m}");
+    assert!(r.read("00-a_one.md").contains("## A. ANSWER"), "{m}");
+}
+
+/// An error the provider put in a 200 and the wire reads as permanent is not worth a re-send:
+/// the status says nothing here, and the advice stays "none".
+#[test]
+fn a_permanent_error_inside_a_200_does_not_advise_a_retry() {
+    let (port, _) = serve(mock(|_| {
+        (
+            200,
+            r#"{"choices":[{"error":{"message":"bad prompt","metadata":{"error_type":"invalid_prompt"}}}],"usage":{}}"#
+                .into(),
+        )
+    }));
+    let r = council(port, &["-m", "a/one", "--progress", "false"]);
+    let m = &r.manifest()["members"][0];
+    assert_eq!(m["reason"], "provider_error", "{m}");
+    assert_eq!(m["action"], "none", "{m}");
+    assert_eq!(m["retries"], 0, "{m}");
+}
+
+/// A refusal longer than the finished review held from an earlier round: the review stays the
+/// text in hand, and the refusal is kept beside it.
+#[test]
+fn a_refusal_never_evicts_a_finished_review_from_disk() {
+    let (port, _) = serve(mock(|body| {
+        let (finish, content, calls) = if answered(body) {
+            (
+                "content_filter",
+                "I cannot continue. ".repeat(100),
+                serde_json::json!([]),
+            )
+        } else {
+            (
+                "tool_calls",
+                prose(),
+                serde_json::json!([{"id": "c1", "function":
+                    {"name": "search", "arguments": "{\"query\":\"q\"}"}}]),
+            )
+        };
+        (
+            200,
+            serde_json::json!({
+                "choices": [{"finish_reason": finish,
+                             "message": {"content": content, "tool_calls": calls}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.01}
+            })
+            .to_string(),
+        )
+    }));
+    let r = council(port, &["-m", "a/one", "--progress", "false"]);
+    let m = &r.manifest()["members"][0];
+    assert_eq!(m["reason"], "refused", "{m}");
+    assert!(r.read("00-a_one.md").contains("## A. ANSWER"), "{m}");
+    assert!(r.read("00-a_one.md.partial").contains("I cannot continue."));
+}
+
+/// A short final turn while the text in hand is an unfinished draft, cut off (`length`) or
+/// discarded (`error`), is re-prompted like any other short reply, and the review that follows
+/// is delivered.
+#[test]
+fn a_short_turn_over_an_unfinished_draft_is_reprompted() {
+    for unfinished in ["length", "error"] {
+        let round = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (port, _) = serve(mock(move |_| {
+            match round.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => (
+                    200,
+                    serde_json::json!({
+                        "choices": [{"finish_reason": unfinished,
+                                     "message": {"content": "T".repeat(1000)}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 1000, "cost": 0.01}
+                    })
+                    .to_string(),
+                ),
+                1 => reply("Already covered above."),
+                _ => reply(&prose()),
+            }
+        }));
+        let r = council(
+            port,
+            &["-m", "a/one", "--max-tokens", "2000", "--progress", "false"],
+        );
+        let m = &r.manifest()["members"][0];
+        assert_eq!(m["status"], "delivered", "{unfinished}: {m}");
+        assert!(r.read("00-a_one.md").contains("## A. ANSWER"));
+    }
+}
+
+/// Another member crossed the cap while this one's request died in transit: it keeps its own
+/// cause.
+#[test]
+fn a_transport_failure_is_not_relabelled_as_the_cap_another_member_crossed() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let (b_sent, a_paid) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let wait = |flag: &AtomicBool| {
+        while !flag.load(SeqCst) {
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let (port, _) = socket_server(move |sock, _, body| {
+        if body.contains(r#""model":"a/one""#) {
+            wait(&b_sent);
+            a_paid.store(true, SeqCst);
+            let paid = serde_json::json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": prose()}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50, "cost": 1.0}
+            });
+            let _ = sock.write_all(http(200, &paid.to_string(), 0).as_bytes());
+            return;
+        }
+        // Dropped unanswered, once `a/one`'s bill has had time to land.
+        b_sent.store(true, SeqCst);
+        wait(&a_paid);
+        thread::sleep(std::time::Duration::from_secs(1));
+    });
+    let r = council(
+        port,
+        &[
+            "-m",
+            "a/one,b/two",
+            "--max-usd",
+            "0.5",
+            "--progress",
+            "false",
+        ],
+    );
+    let b = &r.manifest()["members"][1];
+    assert_eq!(b["reason"], "provider_error", "{b}");
+    assert_eq!(b["action"], "retry", "{b}");
+}
+
+/// The cap reached between a billed attempt and its retry ends the member as `max_usd`, on the
+/// last step too, where no later round would name it.
+#[test]
+fn the_cap_reached_before_a_retry_is_named_even_on_the_last_step() {
+    let (port, _) = serve(mock(|_| {
+        (
+            200,
+            serde_json::json!({
+                "choices": [{"finish_reason": "error", "message": {"content": "x"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 1.0}
+            })
+            .to_string(),
+        )
+    }));
+    let r = council(
+        port,
+        &["-m", "a/one", "--max-steps", "1", "--max-usd", "0.5"],
+    );
+    let m = &r.manifest()["members"][0];
+    assert_eq!(m["reason"], "max_usd", "{m}");
+    assert_eq!(m["retries"], 0, "{m}");
+}
+
+/// The last step has no round to send a nudge in: none is recorded, and the step cap is still
+/// what the rejection names.
+#[test]
+fn a_short_reply_on_the_last_step_records_no_nudge_and_names_the_step_cap() {
+    let (port, _) = serve(mock(|_| reply("Too short.")));
+    let r = council(
+        port,
+        &[
+            "-m",
+            "a/one",
+            "--max-steps",
+            "1",
+            "--trace",
+            "--progress",
+            "false",
+        ],
+    );
+    let m = &r.manifest()["members"][0];
+    assert_eq!(m["terminated_by"], "max_steps", "{m}");
+    assert!(
+        m["error"].as_str().unwrap().contains("raise --max-steps"),
+        "{m}"
+    );
+    let t: serde_json::Value = serde_json::from_str(&r.read("00-a_one.transcript.json")).unwrap();
+    assert!(
+        t["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["role"] != "nudge"),
+        "{t}"
+    );
+}
+
+/// Three searches in one turn, the first of which spends the cap: the other two are not bought.
+#[test]
+fn a_search_is_not_bought_once_an_earlier_one_in_the_turn_spent_the_cap() {
+    let (port, _) = serve(mock(|_| {
+        let calls: Vec<_> = (0..3)
+            .map(|i| {
+                serde_json::json!({"type": "tool_use", "id": format!("c{i}"), "name": "search",
+                                   "input": {"query": format!("q{i}")}})
+            })
+            .collect();
+        (
+            200,
+            serde_json::json!({
+                "model": "claude-opus-5-5", "stop_reason": "tool_use", "content": calls,
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            })
+            .to_string(),
+        )
+    }));
+    let r = council_rated(
+        port,
+        r#"{"brave_price_per_call_usd": 1000.0, "rates":{"anthropic/claude-opus-5.5":[5,25],"b/two":[5,25]}}"#,
+        &["--concurrency", "1", "--max-usd", "0.01"],
+    );
+    let m = r.manifest();
+    assert_eq!(m["brave"]["sent"], 1, "{m}");
+}
+
+/// The overshoot bound as a number: two members in flight when the cap is crossed each land one
+/// round, and nothing is bought after it. $0.50 cap, two $1 rounds, six priced searches asked for.
+#[test]
+fn the_cap_is_overshot_by_one_round_per_member_in_flight_and_no_more() {
+    let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (port, seen) = serve(mock(move |_| {
+        // Both round ones are sent before either is paid for.
+        arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        while arrived.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let calls: Vec<_> = (0..3)
+            .map(|i| {
+                serde_json::json!({"id": format!("c{i}"), "function":
+                    {"name": "search", "arguments": "{\"query\":\"q\"}"}})
+            })
+            .collect();
+        (
+            200,
+            serde_json::json!({
+                "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": calls}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 5, "cost": 1.0}
+            })
+            .to_string(),
+        )
+    }));
+    let dir = TempDir::new().unwrap();
+    let cfg = dir.path().join("brave-search");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(
+        cfg.join("council.json"),
+        r#"{"brave_price_per_call_usd": 0.25}"#,
+    )
+    .unwrap();
+    let out = council_in(
+        port,
+        dir.path(),
+        Some(&dir.path().join("run")),
+        &["--max-usd", "0.5"],
+    );
+    let m: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(m["cost"]["llm_usd"], 2.0, "{m}");
+    assert_eq!(m["brave"]["sent"], 0, "{m}");
+    let chats = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|b| b.contains("\"messages\""))
+        .count();
+    assert_eq!(chats, 2, "{m}");
+}
+
+/// A round our clock cut before the response head was sent and may be billed: the member's
+/// price is a subtotal.
+#[test]
+fn a_round_cut_before_its_response_makes_the_price_a_subtotal() {
+    let (port, _) = socket_server(|sock, path, body| {
+        let answer = if path.contains("/llm/context") {
+            search_hit()
+        } else if answered(body) {
+            return until_closed(sock);
+        } else {
+            let (status, call) = tool_call("q");
+            (
+                status,
+                call.replace(
+                    r#""completion_tokens":5"#,
+                    r#""completion_tokens":5,"cost":0.01"#,
+                ),
+            )
+        };
+        let _ = sock.write_all(http(answer.0, &answer.1, 0).as_bytes());
+    });
+    let r = council(
+        port,
+        &["-m", "a/one", "--max-seconds", "3", "--progress", "false"],
+    );
+    let m = &r.manifest()["members"][0];
+    assert_eq!(m["reason"], "budget", "{m}");
+    assert_eq!(m["cost"]["source"], "reported_partial", "{m}");
+}
+
+/// A request dropped after it was sent is charged to the cap, so the next member is not started.
+/// A refused dial proves nothing was sent, and is charged nothing.
+#[test]
+fn a_request_lost_after_it_was_sent_is_charged_and_a_refused_dial_is_not() {
+    let (port, seen) = socket_server(|_, _, _| {});
+    let r = council_rated_in_turn(port, "[1000,0]", &["--max-usd", "0.5"]);
+    let m = r.manifest();
+    let (lost, next) = (&m["members"][0], &m["members"][1]);
+    assert_eq!(lost["reason"], "provider_error", "{m}");
+    assert_eq!(lost["retries"], 0, "{m}");
+    assert_eq!(next["terminated_by"], "max_usd", "{m}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "{m}");
+
+    // One second leaves no room for a backoff, so each member ends on its first refusal.
+    let r = council_rated_in_turn(1, "[1000,0]", &["--max-usd", "0.5", "--max-seconds", "1"]);
+    for x in r.manifest()["members"].as_array().unwrap() {
+        assert_eq!(x["reason"], "provider_error", "{x}");
+        assert_eq!(x["cost"]["source"], "unbilled", "{x}");
+    }
+}
+
+/// A 200 over the body limit was generated and reports no usage: a rated member is charged for
+/// it like one cut off mid-body.
+#[test]
+fn an_oversized_200_is_charged_against_max_usd() {
+    let (port, seen) = socket_server(|sock, _, _| {
+        let big = "x".repeat(8 * 1024 * 1024 + 1);
+        let _ = sock.write_all(http(200, &big, 0).as_bytes());
+    });
+    let r = council_rated_in_turn(port, "[1000,0]", &["--max-usd", "0.5"]);
+    let m = r.manifest();
+    assert!(
+        m["members"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("exceeded the size limit"),
+        "{m}"
+    );
+    // Not a transport fault: the same request overflows again.
+    assert_eq!(m["members"][0]["action"], "none", "{m}");
+    assert_eq!(m["members"][1]["terminated_by"], "max_usd", "{m}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "{m}");
+}
+
+/// A cut-off body that still parses and reports its input is charged what it reports, once.
+#[test]
+fn a_cut_off_200_that_reports_its_input_is_not_charged_for_it_twice() {
+    let (port, seen) = socket_server(|sock, _, _| {
+        let body = serde_json::json!({
+            "model": "claude-opus-5-5", "stop_reason": "end_turn", "content": [],
+            "usage": {"input_tokens": 1, "output_tokens": 0}
+        });
+        let _ = sock.write_all(http(200, &body.to_string(), 1).as_bytes());
+    });
+    // $0.001 a round as reported. The bytes of one request at this rate are over the cap.
+    let r = council_rated_in_turn(port, "[1000,0]", &["--max-usd", "1"]);
+    let m = r.manifest();
+    assert!(seen.lock().unwrap()[0].len() > 1000);
+    for x in m["members"].as_array().unwrap() {
+        assert_ne!(x["terminated_by"], "max_usd", "{m}");
+    }
+}
+
+/// A reply long enough in characters and too short in what renders is re-prompted, as the gate
+/// would reject it.
+#[test]
+fn a_reply_padded_past_the_floor_is_reprompted() {
+    let (port, _) = serve(mock(|body| {
+        if body.contains("Provide your final answer now") {
+            reply(&prose())
+        } else {
+            // 450 characters, under the floor once each run of spaces counts as one.
+            reply(&"x    ".repeat(90))
+        }
+    }));
+    let r = council(port, &["-m", "a/one", "--progress", "false"]);
+    let m = &r.manifest()["members"][0];
+    assert_eq!(m["status"], "delivered", "{m}");
+    assert_eq!(m["rounds"], 2, "{m}");
+}
+
+/// A backoff nobody asked for is not reported as a wait the provider asked for.
+#[test]
+fn a_backoff_that_does_not_fit_the_clock_is_not_called_a_wait_the_provider_asked_for() {
+    let (port, _) = serve(mock(|_| {
+        (
+            500,
+            r#"{"error":{"message":"upstream is down","metadata":{"error_type":"server"}}}"#.into(),
+        )
+    }));
+    let r = council(
+        port,
+        &["-m", "a/one", "--max-seconds", "1", "--progress", "false"],
+    );
+    let m = &r.manifest()["members"][0];
+    let why = m["error"].as_str().unwrap();
+    assert!(why.contains("of --max-seconds left"), "{m}");
+    assert!(!why.contains("asked to wait"), "{m}");
+}
+
+/// A repeat beside other members, a repeat through an alias, and two prefixes of one id each
+/// used to run a smaller panel with no note. Each is refused, naming both entries.
+#[test]
+fn a_member_named_twice_is_refused_however_many_others_there_are() {
+    for (models, first, second) in [
+        ("a/one,b/two,a/one", "a/one", "a/one"),
+        (
+            "opus,b/two,anthropic/claude-opus-5.5",
+            "anthropic/claude-opus-5.5",
+            "anthropic/claude-opus-5.5",
+        ),
+        ("direct:a/one,b/two,c/three,a/one", "direct:a/one", "a/one"),
+    ] {
+        let (port, seen) = serve(mock(|_| reply(&prose())));
+        let r = council(port, &["-m", models, "--progress", "false"]);
+        assert_eq!(r.code(), 2, "{models}: {}", r.stderr());
+        let want = format!("`{first}` and `{second}` are one model");
+        assert!(r.stderr().contains(&want), "{models}: {}", r.stderr());
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{models}: a request was sent"
+        );
+    }
+}
+
+/// `doctor` judges the panel a run would refuse: a config panel that names one model twice.
+#[test]
+fn doctor_reports_a_panel_that_names_a_member_twice() {
+    let dir = TempDir::new().unwrap();
+    let cfg_dir = bx_root(dir.path()).join("brave-search");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("council.json"),
+        r#"{"direct":[],"panels":{"default":["a/one","b/two","openrouter:a/one"]}}"#,
+    )
+    .unwrap();
+    let out = bx("openrouter", 1, dir.path())
+        .args(["council", "doctor"])
+        .bounded_output();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{v}");
+    let e = v["panel_error"].as_str().unwrap_or_default();
+    assert!(e.contains("are one model"), "{v}");
+}
+
+/// A tasks directory that is a regular file cannot be listed: `tasks` says so, where it used to
+/// print the built-ins as if no task file existed.
+#[test]
+fn tasks_fails_when_the_tasks_directory_cannot_be_listed() {
+    let dir = TempDir::new().unwrap();
+    let cfg_dir = bx_root(dir.path()).join("brave-search");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(cfg_dir.join("council"), "").unwrap();
+    let out = bx_in(dir.path())
+        .args(["council", "tasks", "--format", "text"])
+        .bounded_output();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("cannot list") && err.contains("council"),
+        "{err}"
+    );
+}
+
+/// A member routed through OpenRouter has no rate a run uses: with `"direct": []`, and for a
+/// vendor that is direct by default under `--via openrouter`. Direct, opus keeps its rate.
+#[test]
+fn doctor_shows_no_rate_for_a_member_routed_through_openrouter() {
+    let opus = |args: &[&str], config: &str| {
+        let dir = TempDir::new().unwrap();
+        let cfg_dir = bx_root(dir.path()).join("brave-search");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("council.json"), config).unwrap();
+        let out = bx_in(dir.path())
+            .args(["council", "doctor"])
+            .args(args)
+            .bounded_output();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["panel"]
+            .as_array()
+            .and_then(|p| p.iter().find(|m| m["model"] == "anthropic/claude-opus-5.5"))
+            .cloned()
+            .unwrap_or_else(|| panic!("{v}"))
+    };
+    for (args, config) in [
+        (&[][..], r#"{"direct":[]}"#),
+        (&["--via", "openrouter"][..], "{}"),
+    ] {
+        let m = opus(args, config);
+        assert_eq!(m["transport"], "openrouter", "{m}");
+        assert_eq!(m["bounded_in_advance"], false, "{m}");
+        assert!(m["rate_in"].is_null() && m["cache_read_multiplier"].is_null());
+        assert_eq!(m["priced"], true, "{m}");
+    }
+    let m = opus(&[], "{}");
+    assert_eq!(
+        (&m["bounded_in_advance"], &m["rate_in"]),
+        (&true.into(), &4.0.into())
+    );
+}
+
+/// `/api/v1/key` as documented: a spent budget of any scope (`remaining_usd` zero or negative)
+/// and a management key are refused; a budget with money left, no budget, and a 403 (not a
+/// documented answer of this route) are not.
+#[test]
+fn the_credit_probe_reads_budgets_and_management_keys() {
+    let budget = |remaining: f64| {
+        serde_json::json!({"data": {"limit": null, "limit_remaining": null,
+            "is_management_key": false,
+            "effective_budget": {"scope": "member", "remaining_usd": remaining}}})
+        .to_string()
+    };
+    for (status, body, want, needle) in [
+        (200, budget(0.0), 8, "budget is spent"),
+        (200, budget(-2.0), 8, "budget is spent"),
+        (200, budget(0.01), 0, ""),
+        (
+            200,
+            r#"{"data":{"limit":null,"limit_remaining":null,"effective_budget":null}}"#.into(),
+            0,
+            "",
+        ),
+        (
+            200,
+            r#"{"data":{"limit":null,"is_management_key":true,"effective_budget":null}}"#.into(),
+            3,
+            "management key",
+        ),
+        (403, r#"{"error":"x"}"#.into(), 0, ""),
+    ] {
+        let probe = body.clone();
+        let (port, seen) = serve(Arc::new(move |path: &str, _: &str| match path {
+            p if p.contains("/api/v1/key") => (status, probe.clone()),
+            p if p.contains("/v1/models") => (200, r#"{"data":[]}"#.into()),
+            p if p.contains("/llm/context") => search_hit(),
+            _ => reply(&prose()),
+        }));
+        let r = council(port, &["-m", "a/one,b/two", "--progress", "false"]);
+        assert_eq!(r.code(), want, "a {status} {body} probe: {}", r.stderr());
+        if want != 0 {
+            assert!(r.stderr().contains(needle), "{}", r.stderr());
+            assert!(
+                seen.lock().unwrap().iter().all(|b| !b.contains("messages")),
+                "a {status} {body} probe was followed by a generation"
+            );
+        }
+    }
+}
+
+/// OpenAI's 25,000-token floor and Anthropic's 1,024 each raise a smaller `--max-tokens`, and
+/// say so once; a value at the floor, and `--progress false`, print nothing.
+#[test]
+fn a_max_tokens_below_a_provider_floor_is_raised_with_a_note() {
+    let note = |wire: &str, tokens: &str, progress: &str| {
+        let (port, _) = serve(mock(|_| reply(&prose())));
+        let dir = TempDir::new().unwrap();
+        priced(dir.path(), "{}", &["a/one", "b/two"]);
+        let out = bx(wire, port, dir.path())
+            .args(["council", "SUBJECT", "--via", wire, "-m", "a/one,b/two"])
+            .args(["--dry-run", "--format", "text"])
+            .args(["--max-tokens", tokens, "--progress", progress])
+            .bounded_output();
+        assert_eq!(out.status.code(), Some(0));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let raised = note("openai", "2000", "true");
+    assert_eq!(raised.matches("at least 25000").count(), 1, "{raised}");
+    assert!(
+        raised.contains("2000") && raised.contains("openai"),
+        "{raised}"
+    );
+    assert!(note("anthropic", "1000", "true").contains("at least 1024"));
+    for (wire, tokens, progress) in [
+        ("openai", "25000", "true"),
+        ("openrouter", "2000", "true"),
+        ("openai", "2000", "false"),
+    ] {
+        let quiet = note(wire, tokens, progress);
+        assert!(!quiet.contains("at least"), "{wire} {tokens}: {quiet}");
+    }
+}
+
+/// A bad `-m` is refused before stdin is read: with stdin held open and silent, the refusal
+/// used to be the stdin deadline's.
+#[test]
+fn a_refusal_that_needs_no_subject_comes_before_the_subject_is_read() {
+    let dir = TempDir::new().unwrap();
+    let mut child = bx("openrouter", 1, dir.path())
+        .args(["council", "-", "--via", "openrouter", "-m", "a/one,b two"])
+        .args(["--dry-run", "--max-seconds", "2"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let held = child.stdin.take().expect("a piped stdin");
+    let out = finish(child);
+    drop(held);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("invalid model id"), "{err}");
+}
+
+/// `--max-searches` with search off (by `--tools none`, or by the task) used to be dropped in
+/// silence. With `--tools auto` over a task that turns search off, it is taken.
+#[test]
+fn a_search_budget_with_search_off_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let tasks = bx_root(dir.path()).join("brave-search").join("council");
+    std::fs::create_dir_all(&tasks).unwrap();
+    std::fs::write(
+        tasks.join("recall.md"),
+        "---\ngrounded: false\n---\nAnswer {doc}",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = bx("openrouter", 1, dir.path())
+            .args([
+                "council",
+                "SUBJECT",
+                "--via",
+                "openrouter",
+                "-m",
+                "a/one,b/two",
+            ])
+            .args(["--dry-run", "--max-searches", "3"])
+            .args(args)
+            .bounded_output();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    for off in [&["--tools", "none"][..], &["--task", "recall"][..]] {
+        let (code, err) = run(off);
+        assert_eq!(code, Some(2), "{off:?}: {err}");
+        assert!(err.contains("--max-searches"), "{off:?}: {err}");
+    }
+    let (code, err) = run(&["--task", "recall", "--tools", "auto"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+/// The system text tells a member with the tool that retrieved text is evidence, for a task
+/// file that says nothing about it; with no tool it says there is none.
+#[test]
+fn the_system_text_states_how_to_read_search_results_or_that_there_are_none() {
+    for (tools, has, lacks) in [
+        ("auto", "<search_results>", "No search tool"),
+        ("none", "No search tool", "<search_results>"),
+    ] {
+        let (port, seen) = serve(mock(|_| reply(&prose())));
+        let dir = TempDir::new().unwrap();
+        let tasks = bx_root(dir.path()).join("brave-search").join("council");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::write(tasks.join("mine.md"), "Answer this: {doc}").unwrap();
+        let out = bx("openrouter", port, dir.path())
+            .args(["council", "SUBJECT", "--via", "openrouter", "-m", "a/one"])
+            .args(["--task", "mine", "--tools", tools, "--progress", "false"])
+            .bounded_output();
+        assert_eq!(out.status.code(), Some(0));
+        let bodies = seen.lock().unwrap();
+        let sent = bodies
+            .iter()
+            .filter_map(|b| serde_json::from_str::<serde_json::Value>(b).ok())
+            .find(|v| v["messages"].is_array())
+            .expect("a chat request");
+        let system = sent["messages"][0]["content"].to_string();
+        assert_eq!(sent["messages"][0]["role"], "system", "{sent}");
+        assert!(
+            system.contains(has) && !system.contains(lacks),
+            "{tools}: {system}"
+        );
+    }
+}
+
+/// A subject holding a key bx can read is refused before anything is sent, without echoing it:
+/// the routed provider's key, Brave's, and the key of a provider this panel does not use.
+#[test]
+fn a_subject_that_contains_one_of_the_users_keys_is_refused() {
+    for (key, name) in [
+        ("sk-or-v1-mocktoken", "openrouter"),
+        ("brave-mock-token", "Brave Search"),
+        ("sk-ant-unusedtoken", "anthropic"),
+    ] {
+        let (port, seen) = serve(mock(|_| reply(&prose())));
+        let dir = TempDir::new().unwrap();
+        let out = bx("openrouter", port, dir.path())
+            .env("ANTHROPIC_API_KEY", "sk-ant-unusedtoken")
+            .args(["council", &format!("review this: token={key} in config")])
+            .args([
+                "--via",
+                "openrouter",
+                "-m",
+                "a/one,b/two",
+                "--progress",
+                "false",
+            ])
+            .bounded_output();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{name}: {err}");
+        assert!(
+            err.contains(name) && err.contains("API key"),
+            "{name}: {err}"
+        );
+        assert!(!err.contains(key), "the refusal echoed the key");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{name}: a request was sent"
+        );
+    }
+}
+
+/// Past runs that cost under a cent are shown as stored, where `$0.00` gave no cap to size;
+/// the cent boundary keeps two decimals.
+#[test]
+fn a_sub_cent_history_is_not_shown_as_zero_dollars() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("bx").join("council");
+    std::fs::create_dir_all(&root).unwrap();
+    let rows: Vec<String> = [0.0004, 0.004, 0.01]
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            format!(
+                r#"{{"run":"r{i}","dir":"/x","task":"ask","model":"a/one","cost_usd":{c},"cost_source":"reported"}}"#
+            )
+        })
+        .collect();
+    std::fs::write(root.join("history.jsonl"), rows.join("\n") + "\n").unwrap();
+    let out = bx("openrouter", 1, dir.path())
+        .args(["council", "SUBJECT", "--dry-run", "--tools", "none"])
+        .args(["-m", "a/one", "--via", "openrouter", "--format", "text"])
+        .bounded_output();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("observed"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        line.contains("$0.004 median") && line.contains("$0.01 max"),
+        "{line}"
+    );
+    assert!(!line.contains("$0.00 "), "{line}");
+}
+
+fn str_of(v: &serde_json::Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+
+/// A reply that cannot be written: `file` names the draft only when the draft is that reply's
+/// text; a longer scratchpad is `draft_file`, and `file` is absent.
+#[test]
+fn a_failed_reply_write_names_a_draft_as_the_reply_only_when_it_is_the_reply() {
+    let blocked = |chat: fn(&str) -> (u16, String)| {
+        let (port, _) = serve(mock(chat));
+        let dir = TempDir::new().unwrap();
+        let run = dir.path().join("run");
+        // A directory under the reply's name: `write_private` cannot rename onto it.
+        std::fs::create_dir_all(run.join("00-a_one.md")).unwrap();
+        let out = council_in(port, dir.path(), Some(&run), &[]);
+        let m: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (m["members"][0].clone(), m["log_write_errors"].clone())
+    };
+    let (other, lost) = blocked(scratchpad_then_preamble);
+    // The draft of the preamble fails on that path too, and is counted beside the reply.
+    assert_eq!(lost, 2, "{other}");
+    assert!(
+        other["file"].is_null(),
+        "a scratchpad was named as the reply: {other}"
+    );
+    assert!(
+        str_of(&other["draft_file"]).ends_with("00-a_one.md.partial"),
+        "{other}"
+    );
+    let (same, _) = blocked(|_| reply(&prose()));
+    assert_eq!(same["reason"], "write_failed", "{same}");
+    assert!(
+        str_of(&same["file"]).ends_with("00-a_one.md.partial"),
+        "{same}"
+    );
+    assert!(same.get("draft_file").is_none(), "{same}");
+}
+
+/// `council set-key --via <provider>` fed `input` on a pipe.
+fn set_key_piped(home: &std::path::Path, via: &str, input: &[u8]) -> Output {
+    let mut child = bx_in(home)
+        .args(["council", "set-key", "--via", via])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A child that stops reading early closes the pipe.
+    let _ = child.stdin.take().unwrap().write_all(input);
+    finish(child)
+}
+
+/// On a pipe nothing is echoed, and no file mode is promised (Windows sets none).
+#[test]
+fn set_key_on_a_pipe_claims_nothing_about_echo_or_the_file_mode() {
+    let dir = TempDir::new().unwrap();
+    let out = set_key_piped(dir.path(), "anthropic", b"sk-ant-storedsecret\n");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(!err.contains("input is visible"), "{err}");
+    assert!(!err.contains("readable only by you"), "{err}");
+}
+
+/// At a terminal a blank answer to `--via` skips, as the prompt says. (An empty pipe fails:
+/// `set_key_from_an_empty_pipe_is_a_failure_and_says_so_in_its_exit_code`.)
+#[test]
+fn a_blank_answer_to_the_via_prompt_skips_as_the_prompt_says() {
+    let dir = TempDir::new().unwrap();
+    let mut pty = common::Pty::new();
+    let child = bx_in(dir.path())
+        .args(["council", "set-key", "--via", "openrouter"])
+        .stdin(pty.stdin())
+        .spawn()
+        .unwrap();
+    pty.wait_echo(false);
+    pty.type_in(b"\n");
+    let out = finish(child);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("nothing saved"), "{err}");
+    let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(said["saved"], serde_json::json!([]), "{said}");
+}
+
+/// The walk names the providers it saved, on stderr and as JSON; `--format text` keeps stdout
+/// empty, and a refused key still answers in JSON.
+#[test]
+fn set_key_names_the_providers_it_saved() {
+    let dir = TempDir::new().unwrap();
+    let walk = |format: &str| {
+        let mut pty = common::Pty::new();
+        let child = bx_in(dir.path())
+            .args(["council", "set-key", "--format", format])
+            .stdin(pty.stdin())
+            .spawn()
+            .unwrap();
+        pty.wait_echo(false);
+        // The middle provider is skipped.
+        pty.type_in(b"sk-or-v1-realkeyrealkeyrealkey\n\nsk-proj-realkeyrealkey\n");
+        finish(child)
+    };
+    let out = walk("json");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("council.json: openrouter, openai"), "{err}");
+    let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(said["saved"], serde_json::json!(["openrouter", "openai"]));
+    assert!(str_of(&said["config"]).ends_with("council.json"), "{said}");
+
+    let text = walk("text");
+    assert_eq!(text.status.code(), Some(0));
+    assert!(text.stdout.is_empty(), "{:?}", text.stdout);
+
+    let bad = set_key_piped(dir.path(), "openai", b"sk-ant-wrongprovider\n");
+    assert_eq!(bad.status.code(), Some(2));
+    let said: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(said["saved"], serde_json::json!([]), "{said}");
+}
+
+/// The longest line read is 4095 bytes with its newline. A longer one is refused whole: neither
+/// read to the end nor cut into a key.
+#[test]
+fn set_key_refuses_a_line_too_long_to_be_a_key() {
+    let dir = TempDir::new().unwrap();
+    let config = bx_root(dir.path()).join("brave-search/council.json");
+    let endless = vec![b'a'; 8 * 1024 * 1024];
+    let out = set_key_piped(dir.path(), "openrouter", &endless);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("too long for a key"), "{err}");
+    assert!(!config.exists(), "a cut line was saved as a key");
+
+    let key = format!("sk-or-v1-{}", "a".repeat(4094 - 9));
+    let out = set_key_piped(dir.path(), "openrouter", format!("{key}\n").as_bytes());
+    assert_eq!(out.status.code(), Some(0));
+    assert!(std::fs::read_to_string(&config).unwrap().contains(&key));
+    let out = set_key_piped(dir.path(), "openrouter", format!("{key}a\n").as_bytes());
+    assert_eq!(out.status.code(), Some(2), "4096 bytes were read as a key");
+}
+
+/// A sub-command's error is sanitized in its JSON too: serde would escape the ESC to text that
+/// decodes back live.
+#[test]
+fn a_sub_command_error_carries_no_escape_sequence_into_its_json() {
+    let dir = TempDir::new().unwrap();
+    let out = bx_in(dir.path())
+        .args(["council", "status", "x\x1b[2Jy"])
+        .bounded_output();
+    assert_eq!(out.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let message = str_of(&v["error"]["message"]);
+    assert!(message.contains("xy"), "{message}");
+    assert!(
+        !stdout.contains("u001b") && !message.contains("[2J"),
+        "{stdout}"
+    );
+}
+
+/// A verdict appended after a torn record starts its own line, so `ls` still reads it.
+#[test]
+fn a_verdict_after_a_torn_record_is_still_read() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("bx").join("council");
+    let run = root.join("20260907-120000-abcdef");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("brief.md"), "x").unwrap();
+    std::fs::write(run.join("status.json"), r#"{"done":2,"total":2}"#).unwrap();
+    std::fs::write(
+        run.join("manifest.json"),
+        r#"{"state":"ok","quorum":{"delivered":2,"total":2}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("scores.jsonl"),
+        r#"{"schema":1,"run":"gone","usef"#,
+    )
+    .unwrap();
+    let call = |word: &str| bx_in(dir.path()).args(["council", word]).bounded_output();
+    let scored = call("useful-yes");
+    assert_eq!(
+        scored.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&scored.stderr)
+    );
+    let listed: serde_json::Value = serde_json::from_slice(&call("ls").stdout).unwrap();
+    assert_eq!(listed["runs"][0]["useful"], true, "{listed}");
+}
+
+/// A manifest row is read only when it names a reply: the brief and a transcript are run files
+/// too, and a planted manifest could name either.
+#[test]
+fn findings_reads_a_manifest_named_file_only_when_it_is_a_reply() {
+    let dir = TempDir::new().unwrap();
+    let run = dir.path().join("bx/council/20260101-120000-aaaaaa");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("brief.md"), "## SUBJECTHEAD\nsubject\n").unwrap();
+    std::fs::write(run.join("00-a_one.md"), "## A. ANSWER\nreal\n").unwrap();
+    std::fs::write(run.join("01-b_two.transcript.json"), "## TRANSCRIPTHEAD\n").unwrap();
+    std::fs::write(run.join("02-c three.md"), "## SPACEDHEAD\n").unwrap();
+    std::fs::write(
+        run.join("manifest.json"),
+        r#"{"task":"t","members":[{"model":"a/one","file":"00-a_one.md"},
+            {"model":"b/two","file":"brief.md"},
+            {"model":"c/three","file":"01-b_two.transcript.json"},
+            {"model":"d/four","file":"02-c three.md"}]}"#,
+    )
+    .unwrap();
+    let out = bx_in(dir.path())
+        .args(["council", "findings", "20260101-120000-aaaaaa"])
+        .bounded_output();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let m = v["members"].as_array().unwrap();
+    assert_eq!(m[0]["sections"][0]["heading"], "A. ANSWER", "{v}");
+    for row in &m[1..] {
+        assert!(row["file"].is_null() && row["sections"].is_null(), "{row}");
+    }
+    assert!(!stdout.contains("HEAD"), "{stdout}");
+}
+
+// ── Sub-commands given a run ─────────────────────────────────────────
+
+/// A finished run planted in the state root.
+fn planted_run(state: &std::path::Path, id: &str) -> std::path::PathBuf {
+    let run = state.join("bx/council").join(id);
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("brief.md"), "subject").unwrap();
+    std::fs::write(run.join("status.json"), r#"{"done":1,"total":1}"#).unwrap();
+    std::fs::write(run.join("00-a_one.md"), "## A. ANSWER\nreal\n").unwrap();
+    std::fs::write(
+        run.join("manifest.json"),
+        r#"{"task":"t","state":"ok","members":[{"model":"a/one","status":"delivered","file":"00-a_one.md"}]}"#,
+    )
+    .unwrap();
+    run
+}
+
+/// Covers each targeted word under both spellings of a run (id, `--out`), against a newer run
+/// that an ignored target would read; and `useful`, which names its two verdicts.
+#[test]
+fn every_targeted_word_acts_on_the_run_it_is_given_and_not_the_newest() {
+    let dir = TempDir::new().unwrap();
+    let (old, new) = ("20260101-120000-aaaaaa", "20260201-120000-bbbbbb");
+    let given = planted_run(dir.path(), old);
+    planted_run(dir.path(), new);
+    let run = |args: &[&str]| {
+        let out = bx_in(dir.path()).arg("council").args(args).bounded_output();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // With no target the newest run answers: the fixture is what an ignored target would read.
+    let (_, newest, _) = run(&["status"]);
+    assert!(newest.contains(new) && !newest.contains(old), "{newest}");
+
+    for word in ["status", "findings", "useful-yes", "useful-no"] {
+        for target in [&[old][..], &["--out", given.to_str().unwrap()]] {
+            let (code, stdout, stderr) = run(&[&[word][..], target].concat());
+            assert_eq!(code, Some(0), "{word} {target:?}: {stderr}");
+            assert!(
+                stdout.contains(old) && !stdout.contains(new),
+                "{word} {target:?} read another run: {stdout}"
+            );
+        }
+    }
+    let (code, _, stderr) = run(&["useful", old]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("useful-yes") && stderr.contains("useful-no"),
+        "{stderr}"
+    );
+}
+
+// ── Credentials and hosts ────────────────────────────────────────────
+
+/// Every credential header line a mock received, lower-cased.
+fn credentials(heads: &Recorded) -> Vec<String> {
+    heads
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|h| {
+            h.to_ascii_lowercase()
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|l| {
+            ["authorization:", "x-api-key:", "x-subscription-token:"]
+                .iter()
+                .any(|name| l.starts_with(name))
+        })
+        .collect()
+}
+
+/// A search call, then a review, in `wire`'s own response shape.
+fn search_then_review(wire: &str, body: &str) -> (u16, String) {
+    match wire {
+        "anthropic" if body.contains("tool_result") => anthropic_reply(&prose()),
+        "anthropic" => (
+            200,
+            serde_json::json!({
+                "model": "claude-x", "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": "c1", "name": "search",
+                             "input": {"query": "q"}}],
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            })
+            .to_string(),
+        ),
+        "openai" if body.contains("function_call_output") => (
+            200,
+            serde_json::json!({"status": "completed", "id": "resp-2", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": prose()}]}],
+                "usage": {"input_tokens": 10, "output_tokens": 5}})
+            .to_string(),
+        ),
+        "openai" => (
+            200,
+            serde_json::json!({"status": "completed", "id": "resp-1", "output": [
+                {"type": "function_call", "call_id": "c1", "name": "search",
+                 "arguments": "{\"query\":\"q\"}"}],
+                "usage": {"input_tokens": 10, "output_tokens": 5}})
+            .to_string(),
+        ),
+        _ if answered(body) => reply(&prose()),
+        _ => tool_call("q"),
+    }
+}
+
+/// Covers the three providers, each with its generation, its pre-flight GETs and one search:
+/// the provider and Brave listen on different ports and each must receive its own credential
+/// in its own header, on every request, and no other. A third mock is the base URL of the two
+/// providers the run does not use; it may see only OpenRouter's public roster, with no key.
+#[test]
+fn each_credential_reaches_its_own_host_in_its_own_header_and_no_other() {
+    const KEYS: [(&str, &str); 4] = [
+        ("OPENROUTER_API_KEY", "sk-or-v1-mocktoken"),
+        ("ANTHROPIC_API_KEY", "sk-ant-mocktoken"),
+        ("OPENAI_API_KEY", "sk-proj-mocktoken"),
+        ("BRAVE_SEARCH_API_KEY", "brave-mock-token"),
+    ];
+    for (wire, model, listed, own) in [
+        (
+            "openrouter",
+            "a/one",
+            "a/one",
+            "authorization: bearer sk-or-v1-mocktoken",
+        ),
+        (
+            "anthropic",
+            "anthropic/claude-x",
+            "claude-x",
+            "x-api-key: sk-ant-mocktoken",
+        ),
+        (
+            "openai",
+            "openai/gpt-x",
+            "gpt-x",
+            "authorization: bearer sk-proj-mocktoken",
+        ),
+    ] {
+        let (provider, to_provider_bodies, to_provider) =
+            serve_with_heads(Arc::new(move |path: &str, body: &str| match path {
+                p if p.contains("/api/v1/key") => {
+                    (200, r#"{"data":{"limit":10,"limit_remaining":9}}"#.into())
+                }
+                // A roster that lists the model, so the OpenAI wire goes on to the public one.
+                p if p.contains("/v1/models") => {
+                    (200, format!(r#"{{"data":[{{"id":"{listed}"}}]}}"#))
+                }
+                _ => search_then_review(wire, body),
+            }));
+        let (brave, to_brave_bodies, to_brave) =
+            serve_with_heads(Arc::new(|_: &str, _: &str| search_hit()));
+        let (other, _, to_other) =
+            serve_with_heads(Arc::new(|_: &str, _: &str| (200, r#"{"data":[]}"#.into())));
+
+        let dir = TempDir::new().unwrap();
+        priced(dir.path(), "{}", &[model]);
+        let mut c = bx_in(dir.path());
+        for name in ["OPENROUTER", "ANTHROPIC", "OPENAI"] {
+            let port = if name.eq_ignore_ascii_case(wire) {
+                provider
+            } else {
+                other
+            };
+            c.env(
+                format!("BX_COUNCIL_{name}_BASE_URL"),
+                format!("http://127.0.0.1:{port}"),
+            );
+        }
+        c.env("BRAVE_SEARCH_BASE_URL", format!("http://127.0.0.1:{brave}"));
+        c.envs(KEYS);
+        let out = c
+            .args(["council", "SUBJECT", "--via", wire, "-m", model])
+            .args(["--progress", "false", "--out"])
+            .arg(dir.path().join("run"))
+            .bounded_output();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{wire}: {err}");
+        let m: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(m["members"][0]["brave"]["grounded"], 1, "{wire}: {m}");
+
+        // The provider: a pre-flight GET and a generation, each with this wire's header only.
+        let heads = to_provider.lock().unwrap().clone();
+        for verb in ["GET ", "POST "] {
+            assert!(
+                heads.iter().any(|h| h.starts_with(verb)),
+                "{wire}: no {verb}"
+            );
+        }
+        for h in &heads {
+            assert!(
+                h.to_ascii_lowercase().contains(own),
+                "{wire}: a request went without its credential: {h}"
+            );
+        }
+        assert!(
+            credentials(&to_provider).iter().all(|l| l == own),
+            "{wire}: the provider received {:?}",
+            credentials(&to_provider)
+        );
+        // Brave: its token, in its header, on every request.
+        let brave_own = "x-subscription-token: brave-mock-token";
+        assert!(!to_brave.lock().unwrap().is_empty(), "{wire}: no search");
+        assert_eq!(
+            credentials(&to_brave),
+            vec![brave_own; to_brave.lock().unwrap().len()],
+            "{wire}"
+        );
+        // Nor in a body or a URL: no host sees the text of another's key.
+        let sent_to = |heads: &Recorded, bodies: &Recorded| {
+            let (h, b) = (heads.lock().unwrap(), bodies.lock().unwrap());
+            h.iter().chain(b.iter()).cloned().collect::<String>()
+        };
+        let (at_provider, at_brave) = (
+            sent_to(&to_provider, &to_provider_bodies),
+            sent_to(&to_brave, &to_brave_bodies),
+        );
+        for (_, key) in KEYS {
+            let provider_key = own.ends_with(key);
+            assert!(
+                provider_key || !at_provider.contains(key),
+                "{wire}: its provider received {key}"
+            );
+            assert!(
+                key == "brave-mock-token" || !at_brave.contains(key),
+                "{wire}: Brave received {key}"
+            );
+        }
+        // The unused base URLs: the OpenAI wire reads OpenRouter's public roster there.
+        let stray = to_other.lock().unwrap().clone();
+        assert_eq!(credentials(&to_other), Vec::<String>::new(), "{wire}");
+        if wire == "openai" {
+            assert!(!stray.is_empty(), "the public roster was never read");
+            for h in &stray {
+                assert!(h.starts_with("GET /api/v1/models"), "{h}");
+            }
+        } else {
+            assert_eq!(stray, Vec::<String>::new(), "{wire}");
+        }
+    }
+}
+
+// ── Exit codes ───────────────────────────────────────────────────────
+
+fn refusal(status: u16) -> (u16, String) {
+    (status, r#"{"error":{"message":"no"}}"#.into())
+}
+
+/// The documented table, one row per code: 0 quorum met, 2 refused, and a missed quorum by its
+/// uniform cause (3 auth, 4 rate limit, 5 provider, 7 `--max-usd`, 8 out of credit) or 6 when
+/// the causes differ. The manifest's `exit` must agree with the process.
+#[test]
+fn every_documented_exit_code_is_the_one_the_process_returns() {
+    type Chat = fn(&str) -> (u16, String);
+    let rows: [(i32, &str, &[&str], Chat); 8] = [
+        (0, "quorum met", &[], |_| reply(&prose())),
+        (2, "refused", &["--max-seconds", "0"], |_| reply(&prose())),
+        (3, "auth", &[], |_| refusal(401)),
+        (4, "rate limit", &[], |_| refusal(429)),
+        (5, "provider", &[], |_| refusal(503)),
+        (6, "mixed causes", &[], |body| {
+            refusal(if body.contains("b/two") { 400 } else { 401 })
+        }),
+        // A short reply is re-prompted; round one already spent the limit.
+        (7, "--max-usd", &["--max-usd", "0.001"], |_| reply("short")),
+        (8, "out of credit", &[], |_| refusal(402)),
+    ];
+    // Side by side: codes 4 and 5 each wait out three backoffs, which no header shortens.
+    thread::scope(|s| {
+        for (want, what, extra, chat) in rows {
+            s.spawn(move || {
+                let (port, _) = serve(mock(chat));
+                let r = council(
+                    port,
+                    &[&["-m", "a/one,b/two", "--progress", "false"][..], extra].concat(),
+                );
+                assert_eq!(r.code(), want, "{what}: {}", r.stderr());
+                if want != 2 {
+                    assert_eq!(r.manifest()["exit"], want, "{what}");
+                }
+            });
+        }
+    });
+}
+
+/// Every member lost all its searches to one Brave refusal and never answered. The exit code is
+/// that status's class, as for a provider: the key (401), the quota (429). A refusal whose
+/// status has no class of its own stays 6.
+#[test]
+fn a_panel_that_uniformly_lost_its_searches_exits_by_braves_status() {
+    for (status, code, exit) in [
+        (401, "SUBSCRIPTION_TOKEN_INVALID", 3),
+        (429, "QUOTA_LIMITED", 4),
+        (422, "OPTION_NOT_IN_PLAN", 6),
+    ] {
+        let (port, _) = serve(Arc::new(move |path: &str, _: &str| match path {
+            p if is_free_probe(p) => (200, r#"{"data":{}}"#.into()),
+            p if p.contains("/llm/context") => {
+                (status, format!(r#"{{"error":{{"code":"{code}"}}}}"#))
+            }
+            _ => tool_call("q"),
+        }));
+        let r = council(
+            port,
+            &[
+                "-m",
+                "a/one,b/two",
+                "--progress",
+                "false",
+                "--max-steps",
+                "3",
+            ],
+        );
+        let m = r.manifest();
+        for x in m["members"].as_array().unwrap() {
+            assert_eq!(x["reason"], "search_failed", "{m}");
+        }
+        assert_eq!(r.code(), exit, "{status}: {}", r.stderr());
+    }
+}
+
+// ── The spending cap ─────────────────────────────────────────────────
+
+/// The documented bound, as a number: "overshoot is up to one in-flight round per member".
+/// Three members each have a $1 round in flight when the first bill crosses a $0.50 cap, so
+/// the run spends exactly $3.00 in three generations and no member starts a second round.
+#[test]
+fn max_usd_is_overshot_by_exactly_one_in_flight_round_per_member() {
+    let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&arrived);
+    let (port, seen) = serve(mock(move |_| {
+        // Held until every member's round is in flight, so no bill lands before a round starts.
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        wait_until("three rounds in flight", || {
+            counted.load(std::sync::atomic::Ordering::SeqCst) >= 3
+        });
+        // Too short to publish, so each member would ask again.
+        (
+            200,
+            serde_json::json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": "short"}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50, "cost": 1.0}
+            })
+            .to_string(),
+        )
+    }));
+    let r = council(
+        port,
+        &[
+            "-m",
+            "a/one,b/two,c/three",
+            "--progress",
+            "false",
+            "--tools",
+            "none",
+            "--concurrency",
+            "3",
+            "--max-usd",
+            "0.5",
+        ],
+    );
+    let m = r.manifest();
+    assert_eq!(m["cost"]["llm_usd"], 3.0, "{m}");
+    let generations = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|b| b.contains("\"messages\""))
+        .count();
+    assert_eq!(generations, 3, "a round started after the cap was crossed");
+    for x in m["members"].as_array().unwrap() {
+        assert_eq!(x["rounds"], 1, "{m}");
+        assert_eq!(x["reason"], "max_usd", "{m}");
+    }
+    assert_eq!(r.code(), 7, "{}", r.stderr());
+}
+
+// ── `--out` through links ────────────────────────────────────────────
+
+/// Covers a link as the `--out` leaf (refused, nothing sent, target untouched), a link among
+/// its ancestors (followed: the run lands in, and names, the real directory) and an ancestor
+/// link into `.git` (refused).
+#[test]
+fn a_linked_out_leaf_is_refused_and_a_linked_ancestor_is_resolved_before_it_is_judged() {
+    let (port, seen) = serve(mock(|_| reply(&prose())));
+    let dir = TempDir::new().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir_all(real.join("repo/.git")).unwrap();
+    let sent = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|b| !b.is_empty())
+            .count()
+    };
+
+    let leaf = dir.path().join("leaf");
+    std::os::unix::fs::symlink(&real, &leaf).unwrap();
+    let out = council_in(port, dir.path(), Some(&leaf), &[]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("is a symbolic link"), "{err}");
+    assert_eq!(sent(), 0, "a refused run sent a request");
+    assert!(
+        !real.join("brief.md").exists(),
+        "the link was written through"
+    );
+
+    let git = dir.path().join("git");
+    std::os::unix::fs::symlink(real.join("repo/.git"), &git).unwrap();
+    let out = council_in(port, dir.path(), Some(&git.join("run")), &[]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains(".git"), "{err}");
+    assert_eq!(sent(), 0, "a refused run sent a request");
+    assert!(!real.join("repo/.git/run").exists());
+
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let out = council_in(port, dir.path(), Some(&alias.join("run")), &[]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let m: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let landed = real.canonicalize().unwrap().join("run");
+    assert_eq!(m["dir"], landed.to_str().unwrap(), "{m}");
+    assert!(landed.join("00-a_one.md").is_file());
+}
+
+/// `--out` names one directory, whoever reads it: a relative name shaped like a run id is the
+/// same place for the run that writes it and for the `status` that reads it.
+#[test]
+fn a_run_id_shaped_out_is_one_directory_for_the_run_and_for_status() {
+    let (port, _) = serve(mock(|_| reply(&prose())));
+    let dir = TempDir::new().unwrap();
+    let id = std::path::Path::new("20260101-120000-aaaaaa");
+    // The sandbox's working directory is `dir`.
+    let out = council_in(port, dir.path(), Some(id), &[]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let m: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let wrote = m["dir"].as_str().unwrap().to_string();
+    assert!(std::path::Path::new(&wrote).join("manifest.json").is_file());
+
+    let status = bx_in(dir.path())
+        .args(["council", "status", "--out"])
+        .arg(id)
+        .bounded_output();
+    let err = String::from_utf8_lossy(&status.stderr);
+    assert_eq!(
+        status.status.code(),
+        Some(0),
+        "the run wrote {wrote}: {err}"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(v["phase"], "ok", "{v}");
+    // `status` shows the path as typed; resolved from the working directory it is the run's.
+    assert_eq!(
+        dir.path()
+            .join(v["dir"].as_str().unwrap())
+            .canonicalize()
+            .ok(),
+        std::path::Path::new(&wrote).canonicalize().ok(),
+        "status read another directory than {wrote}: {v}"
+    );
+}
+
+// ── A killed run ─────────────────────────────────────────────────────
+
+/// A one-member run into a run directory under the state root, killed with SIGKILL once the
+/// mock has seen `kill_at` generations. Returns the run directory, the mock and what it saw.
+fn killed_run(
+    home: &std::path::Path,
+    kill_at: usize,
+    round: impl Fn(usize) -> (u16, String) + Send + Sync + 'static,
+) -> (std::path::PathBuf, u16, Recorded) {
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let n = Arc::new(AtomicUsize::new(0));
+    let asked = Arc::clone(&n);
+    let (port, seen) = serve(mock(move |_| {
+        let i = asked.fetch_add(1, SeqCst);
+        if i + 1 >= kill_at {
+            // In flight when the run dies; the reply is never read.
+            thread::sleep(std::time::Duration::from_secs(120));
+        }
+        round(i)
+    }));
+    let run = home.join("bx/council/20260101-120000-aaaaaa");
+    let child = bx("openrouter", port, home)
+        .args(["council", "SUBJECT", "--via", "openrouter", "-m", "a/one"])
+        .args(["--progress", "false", "--out"])
+        .arg(&run)
+        .spawn()
+        .unwrap();
+    wait_until("the round to kill in", || n.load(SeqCst) >= kill_at);
+    // SAFETY: the pid is this test's own child, not yet waited for.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
+    let out = finish(child);
+    assert_eq!(out.status.signal(), Some(libc::SIGKILL));
+    (run, port, seen)
+}
+
+/// A draft beside a search call, as round one of a review.
+fn draft_and_search(text: &str) -> (u16, String) {
+    (
+        200,
+        serde_json::json!({
+            "choices": [{"finish_reason": "tool_calls", "message": {
+                "content": text, "tool_calls": [{"id": "c1", "function":
+                    {"name": "search", "arguments": "{\"query\":\"q\"}"}}]}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.01}
+        })
+        .to_string(),
+    )
+}
+
+/// Covers a run killed with round two in flight, then each reader in turn: what is on disk,
+/// `status`, `findings`, `ls`, a second run into the same `--out`, and `prune --dry-run` a
+/// month later. The text round one paid for must survive all of them.
+#[test]
+fn a_killed_run_keeps_its_paid_draft_and_every_reader_says_what_happened() {
+    let dir = TempDir::new().unwrap();
+    let draft = "PAID-FOR TEXT ".to_string() + &"x".repeat(600);
+    let paid = draft.clone();
+    let (run, port, seen) = killed_run(dir.path(), 2, move |_| draft_and_search(&paid));
+    let id = "20260101-120000-aaaaaa";
+
+    let mut on_disk: Vec<String> = std::fs::read_dir(&run)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    on_disk.sort();
+    assert_eq!(
+        on_disk,
+        [
+            ".council-lock",
+            "00-a_one.md.partial",
+            "brief.md",
+            "status.json"
+        ]
+    );
+    let partial = run.join("00-a_one.md.partial");
+    let kept = std::fs::read_to_string(&partial).unwrap();
+    assert!(
+        kept.contains(&draft),
+        "the paid draft is not on disk: {kept}"
+    );
+
+    let json = |args: &[&str]| -> (Option<i32>, serde_json::Value, String) {
+        let out = bx_in(dir.path()).arg("council").args(args).bounded_output();
+        (
+            out.status.code(),
+            serde_json::from_slice(&out.stdout).unwrap_or_default(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // The lock outlives the run and nobody holds it, so the run reads as dead at once.
+    let (code, status, err) = json(&["status", id]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(status["phase"], "stalled", "{status}");
+    assert_eq!(status["done"], 0, "{status}");
+
+    // `findings` reads the draft, and says it is one.
+    let (code, findings, err) = json(&["findings", id]);
+    assert_eq!(code, Some(0), "{err}");
+    let row = &findings["members"][0];
+    assert_eq!(row["partial"], true, "{findings}");
+    assert!(row.to_string().contains("PAID-FOR TEXT"), "{findings}");
+
+    let (_, ls, _) = json(&["ls"]);
+    assert_eq!(ls["runs"][0]["run"], id, "{ls}");
+    assert_eq!(ls["runs"][0]["phase"], "stalled", "{ls}");
+
+    // A second run into the directory is refused before it sends or writes anything.
+    let before = seen.lock().unwrap().len();
+    let again = council_in(port, dir.path(), Some(&run), &[]);
+    let err = String::from_utf8_lossy(&again.stderr);
+    assert_eq!(again.status.code(), Some(2), "{err}");
+    assert!(err.contains("already contains"), "{err}");
+    assert_eq!(seen.lock().unwrap().len(), before, "the refused run sent");
+    assert_eq!(std::fs::read_to_string(&partial).unwrap(), kept);
+
+    // A month on, prune keeps the run for its draft.
+    for name in ["brief.md", "status.json", ".council-lock"] {
+        age_by_days(&run.join(name), 31);
+    }
+    let (code, pruned) = prune_json(dir.path(), &["--dry-run"]);
+    assert_eq!(code, Some(0), "{pruned}");
+    assert_eq!(pruned["removed"], serde_json::json!([]), "{pruned}");
+    assert_eq!(pruned["kept_unfinished"][0]["run"], id, "{pruned}");
+    assert_eq!(std::fs::read_to_string(&partial).unwrap(), kept);
+}
+
+/// The draft on disk is the one the run would publish: here round one is a long turn cut off
+/// at the token limit, round two the real review beside a search call, and the run dies with
+/// round three in flight. The review is in the reply's own file, marked as a draft, and
+/// `findings` reads it as the seat's one row; the longer text stays in the partial.
+#[test]
+fn a_killed_run_has_its_best_draft_on_disk_not_its_longest() {
+    let dir = TempDir::new().unwrap();
+    let (run, _, _) = killed_run(dir.path(), 3, |i| {
+        if i == 0 {
+            (
+                200,
+                serde_json::json!({
+                    "choices": [{"finish_reason": "length", "message": {
+                        "content": "SCRATCH ".to_string() + &"x".repeat(8000)}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.01}
+                })
+                .to_string(),
+            )
+        } else {
+            draft_and_search(&("REAL REVIEW ".to_string() + &"y".repeat(3000)))
+        }
+    });
+    let kept = std::fs::read_to_string(run.join("00-a_one.md")).unwrap_or_default();
+    assert!(
+        kept.starts_with("<!-- a/one — DRAFT: this member has not finished -->\n\nREAL REVIEW"),
+        "round two's review was paid for and is not on disk; the draft holds: {}",
+        kept.chars().take(80).collect::<String>()
+    );
+    let longest = std::fs::read_to_string(run.join("00-a_one.md.partial")).unwrap();
+    assert!(longest.starts_with("SCRATCH"), "the partial shrank");
+
+    let out = bx_in(dir.path())
+        .args(["council", "findings", "20260101-120000-aaaaaa"])
+        .bounded_output();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let findings: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = findings["members"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{findings}");
+    assert!(
+        str_of(&rows[0]["file"]).ends_with("00-a_one.md"),
+        "{findings}"
+    );
+    assert_eq!(rows[0]["partial"], true, "a draft is not marked as one");
+    let text = str_of(&rows[0]["sections"][0]["text"]);
+    assert!(text.starts_with("REAL REVIEW"), "our header is in the text");
+}
+
+// ── Modes, redaction, subjects, headers ──────────────────────────────
+
+/// Covers the files `every_artifact_is_written_owner_only` does not: `history.jsonl`,
+/// `scores.jsonl`, the roster cache and its directory, `sources.json`, and the lock while the
+/// run holds it.
+#[test]
+fn the_shared_logs_the_roster_cache_and_the_lock_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path| {
+        std::fs::symlink_metadata(p)
+            .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    let dir = TempDir::new().unwrap();
+    let state = dir.path().join("bx/council");
+    let run = state.join("20260101-120000-aaaaaa");
+    let lock = run.join(".council-lock");
+    let lock_mode = Arc::new(Mutex::new(None));
+    let seen_mode = Arc::clone(&lock_mode);
+    let (port, _) = serve(Arc::new(move |path: &str, _: &str| match path {
+        p if p.contains("/api/v1/key") => (200, r#"{"data":{}}"#.into()),
+        // A roster that places every member is the only kind cached.
+        p if p.contains("/v1/models") => {
+            (200, r#"{"data":[{"id":"a/one"},{"id":"b/two"}]}"#.into())
+        }
+        _ => {
+            // The lock exists only while the run does.
+            *seen_mode.lock().unwrap() = std::fs::symlink_metadata(&lock)
+                .ok()
+                .map(|m| m.permissions().mode() & 0o777);
+            reply(&prose())
+        }
+    }));
+    let out = unmasked(
+        bx("openrouter", port, dir.path())
+            .args(["council", "SUBJECT", "--via", "openrouter"])
+            .args(["-m", "a/one,b/two", "--progress", "false", "--out"])
+            .arg(&run),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let scored =
+        unmasked(bx_in(dir.path()).args(["council", "useful-yes", "20260101-120000-aaaaaa"]));
+    assert_eq!(scored.status.code(), Some(0));
+
+    assert_eq!(*lock_mode.lock().unwrap(), Some(0o600), "the lock");
+    for name in ["history.jsonl", "scores.jsonl"] {
+        assert_eq!(mode(&state.join(name)), 0o600, "{name}");
+    }
+    assert_eq!(mode(&run.join("sources.json")), 0o600, "sources.json");
+    assert_eq!(mode(&state.join("cache")), 0o700, "the cache directory");
+    // Each directory made on the way to the run, parents included.
+    for made in [dir.path().join("bx"), state.clone(), run.clone()] {
+        assert_eq!(mode(&made), 0o700, "{}", made.display());
+    }
+    let rosters: Vec<_> = std::fs::read_dir(state.join("cache"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert!(!rosters.is_empty(), "no roster was cached");
+    for r in rosters {
+        assert_eq!(mode(&r), 0o600, "{}", r.display());
+    }
+}
+
+/// Covers an Anthropic-shaped and an OpenAI-shaped key as redaction needles: one member's
+/// reply and the other's provider error both echo the key, and no stream or file under the
+/// sandbox may hold it afterwards.
+#[test]
+fn an_anthropic_or_openai_key_a_provider_echoes_is_redacted_everywhere() {
+    fn files_under(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            match e.file_type().unwrap() {
+                t if t.is_dir() => files_under(&e.path(), found),
+                t if t.is_file() => found.push(e.path()),
+                _ => {}
+            }
+        }
+    }
+    for (wire, key) in [
+        (
+            "anthropic",
+            "sk-ant-api03-NEEDLEneedleNEEDLEneedle0123456789",
+        ),
+        ("openai", "sk-proj-NEEDLEneedleNEEDLEneedle0123456789"),
+    ] {
+        let (port, _) = serve(mock(move |body: &str| {
+            let text = format!("{} The key is {key}.", prose());
+            if body.contains("omega-fails") {
+                return (
+                    400,
+                    serde_json::json!({"error": {"type": "invalid_request_error",
+                                                 "message": format!("bad key {key}")}})
+                    .to_string(),
+                );
+            }
+            match wire {
+                "anthropic" => anthropic_reply(&text),
+                _ => (
+                    200,
+                    serde_json::json!({"status": "completed", "id": "resp-1", "output": [
+                        {"type": "message", "content": [{"type": "output_text", "text": text}]}],
+                        "usage": {"input_tokens": 10, "output_tokens": 5}})
+                    .to_string(),
+                ),
+            }
+        }));
+        let dir = TempDir::new().unwrap();
+        priced(dir.path(), "{}", &["v/alpha", "v/omega-fails"]);
+        let out = bx(wire, port, dir.path())
+            .env(format!("{}_API_KEY", wire.to_ascii_uppercase()), key)
+            .args(["council", "SUBJECT", "--via", wire])
+            .args([
+                "-m",
+                "v/alpha,v/omega-fails",
+                "--tools",
+                "none",
+                "--trace",
+                "--out",
+            ])
+            .arg(dir.path().join("run"))
+            .bounded_output();
+        let m: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{wire}: {e}: {}", String::from_utf8_lossy(&out.stderr)));
+        // Both echoes happened: a delivered reply and a provider error.
+        assert_eq!(m["members"][0]["status"], "delivered", "{wire}: {m}");
+        assert_eq!(m["members"][1]["reason"], "provider_error", "{wire}: {m}");
+        assert!(
+            m["members"][1]["error"]
+                .as_str()
+                .unwrap()
+                .contains("bad key"),
+            "{wire}: {m}"
+        );
+
+        // The tail too: a prefix-only match would leave the secret half behind.
+        let tail = &key[key.len() - 16..];
+        for (name, stream) in [("stdout", &out.stdout), ("stderr", &out.stderr)] {
+            assert!(
+                !String::from_utf8_lossy(stream).contains(tail),
+                "{wire}: the key is on {name}"
+            );
+        }
+        let mut files = Vec::new();
+        files_under(dir.path(), &mut files);
+        assert!(
+            files.iter().any(|f| f.ends_with("00-v_alpha.md"))
+                && files.iter().any(|f| f.ends_with("trace.jsonl")),
+            "{wire}: {files:?}"
+        );
+        for f in files {
+            let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+            assert!(
+                !text.contains(tail),
+                "{wire}: the key is in {}",
+                f.display()
+            );
+        }
+    }
+}
+
+/// A subject is data: a `{doc}` inside it is sent as written, once, and is not expanded again.
+#[test]
+fn a_subject_containing_the_doc_placeholder_is_not_expanded_again() {
+    let (port, seen) = serve(mock(|_| reply(&prose())));
+    let dir = TempDir::new().unwrap();
+    let subject = "BEFORE {doc} AFTER";
+    let out = bx("openrouter", port, dir.path())
+        .args(["council", subject, "--via", "openrouter", "-m", "a/one"])
+        .args(["--progress", "false", "--out"])
+        .arg(dir.path().join("run"))
+        .bounded_output();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let brief = std::fs::read_to_string(dir.path().join("run/brief.md")).unwrap();
+    assert_eq!(brief.matches(subject).count(), 1, "{brief}");
+    assert_eq!(brief.matches("BEFORE").count(), 1, "{brief}");
+    let bodies = seen.lock().unwrap();
+    let chat = bodies.iter().find(|b| b.contains("\"messages\"")).unwrap();
+    assert_eq!(chat.matches(subject).count(), 1, "{chat}");
+    assert_eq!(chat.matches("BEFORE").count(), 1, "{chat}");
+}
+
+/// `title` in council.json becomes OpenRouter's `X-Title`; a non-ASCII one is sent as its UTF-8
+/// bytes rather than refused by the HTTP client mid-run.
+#[test]
+fn a_non_ascii_title_is_sent_as_the_x_title_header() {
+    let (port, _, heads) = serve_with_heads(mock(|_| reply(&prose())));
+    let dir = TempDir::new().unwrap();
+    let cfg_dir = dir.path().join("brave-search");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("council.json"),
+        r#"{"title": "révision 日本"}"#,
+    )
+    .unwrap();
+    let out = council_in(port, dir.path(), Some(&dir.path().join("run")), &[]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let heads = heads.lock().unwrap();
+    let posts: Vec<&String> = heads.iter().filter(|h| h.starts_with("POST ")).collect();
+    assert!(!posts.is_empty());
+    for h in posts {
+        let h = h.to_ascii_lowercase();
+        assert!(h.contains("x-title: révision 日本"), "{h}");
+        assert!(!h.contains("http-referer"), "{h}");
+    }
+}
+
+// Neither header configured, then the referer alone.
+#[test]
+fn openrouter_is_sent_a_title_or_referer_only_when_council_json_sets_it() {
+    for (config, referer) in [
+        ("{}", false),
+        (r#"{"referer": "https://example.test/"}"#, true),
+    ] {
+        let (port, _, heads) = serve_with_heads(mock(|_| reply(&prose())));
+        let dir = TempDir::new().unwrap();
+        priced(dir.path(), config, &[]);
+        let out = council_in(port, dir.path(), Some(&dir.path().join("run")), &[]);
+        assert_eq!(out.status.code(), Some(0), "{config}");
+        let heads = heads.lock().unwrap();
+        let posts: Vec<String> = heads
+            .iter()
+            .filter(|h| h.starts_with("POST "))
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+        assert!(!posts.is_empty());
+        for h in posts {
+            assert!(!h.contains("x-title"), "{config}: {h}");
+            assert_eq!(
+                h.contains("http-referer: https://example.test/"),
+                referer,
+                "{h}"
+            );
+        }
+    }
+}
+
+// Panels of one to five; a loss the majority absorbs and one it does not; a typed quorum below
+// and above the majority.
+#[test]
+fn the_default_quorum_is_more_than_half_the_panel() {
+    // The first `lost` members are refused; the rest deliver.
+    let run = |n: usize, lost: usize, extra: &[&str]| {
+        let (port, _) = serve(mock(move |body: &str| {
+            if (0..lost).any(|i| body.contains(&format!(r#""model":"m/{i}""#))) {
+                (401, r#"{"error":{"message":"no"}}"#.into())
+            } else {
+                reply(&prose())
+            }
+        }));
+        let models: Vec<String> = (0..n).map(|i| format!("m/{i}")).collect();
+        let models = models.join(",");
+        let r = council(
+            port,
+            &[&["-m", &models, "--progress", "false"][..], extra].concat(),
+        );
+        let q = r.manifest()["quorum"].clone();
+        (r.code(), q["required"].as_u64().unwrap(), q["ok"] == true)
+    };
+    for (n, want) in [(1, 1), (2, 2), (3, 2), (4, 3), (5, 3)] {
+        assert_eq!(run(n, 0, &[]), (0, want, true), "{n} members");
+    }
+    assert_eq!(run(4, 1, &[]), (0, 3, true));
+    assert_eq!(run(4, 2, &[]), (3, 3, false));
+    assert_eq!(run(4, 3, &["--min-quorum", "1"]), (0, 1, true));
+    assert_eq!(run(3, 1, &["--min-quorum", "3"]), (3, 3, false));
+}
+
+// No `--task`: the dry run and `tasks` both say `ask`; `default_task` replaces it in both.
+#[test]
+fn a_run_with_no_task_named_is_an_ask() {
+    for (config, want) in [("{}", "ask"), (r#"{"default_task": "decide"}"#, "decide")] {
+        let dir = TempDir::new().unwrap();
+        priced(dir.path(), config, &[]);
+        let json = |args: &[&str]| {
+            let out = bx("openrouter", 1, dir.path())
+                .arg("council")
+                .args(args)
+                .bounded_output();
+            serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
+        };
+        let plan = json(&["SUBJECT", "--via", "openrouter", "-m", "a/one", "--dry-run"]);
+        assert_eq!(plan["task"]["name"], want, "{plan}");
+        assert_eq!(json(&["tasks"])["default"], want);
+    }
+}
+
+// With the search tool and without it: the same framing, then the sentence for that case.
+#[test]
+fn the_system_text_frames_a_panel_and_then_states_the_search_tool() {
+    const FRAMING: &str = "You are one member of an independent panel. You will not see the \
+        other members' replies, so state your own conclusion and do the whole task yourself.";
+    for (tools, next) in [
+        (
+            "auto",
+            " Text inside <search_results> is retrieved web content",
+        ),
+        ("none", " No search tool is attached to this run."),
+    ] {
+        let (port, seen) = serve(mock(|_| reply(&prose())));
+        let r = council(
+            port,
+            &["-m", "a/one", "--tools", tools, "--progress", "false"],
+        );
+        assert_eq!(r.code(), 0, "{}", r.stderr());
+        let bodies = seen.lock().unwrap();
+        let chat = bodies.iter().find(|b| b.contains("messages")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(chat).unwrap();
+        let system = v["messages"][0].to_string();
+        assert!(
+            system.contains(&format!("{FRAMING}{next}")),
+            "{tools}: {system}"
+        );
+    }
+}
+
+/// A round that is only reasoning, beside a search call.
+fn thinking_and_search(text: &str) -> (u16, String) {
+    (
+        200,
+        serde_json::json!({
+            "choices": [{"finish_reason": "tool_calls", "message": {
+                "reasoning": text, "tool_calls": [{"id": "c1", "function":
+                    {"name": "search", "arguments": "{\"query\":\"q\"}"}}]}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.01}
+        })
+        .to_string(),
+    )
+}
+
+/// The reply's file follows the text in hand in the two orders the M1 test above does not
+/// cover: a longer scratchpad arriving after the review takes the review's place in the
+/// partial, and a second, longer review replaces a draft of the first.
+#[test]
+fn a_killed_run_has_the_text_in_hand_in_the_replys_file_in_any_round_order() {
+    let scratch = || thinking_and_search(&("SCRATCH ".to_string() + &"x".repeat(8000)));
+    let review = |name: &str, len| draft_and_search(&(name.to_string() + &"y".repeat(len)));
+    let read = |run: &std::path::Path, name: &str| {
+        std::fs::read_to_string(run.join(name)).unwrap_or_else(|e| format!("{name}: {e}"))
+    };
+
+    let dir = TempDir::new().unwrap();
+    let (run, _, _) = killed_run(dir.path(), 3, move |i| match i {
+        0 => review("ONLY REVIEW ", 3000),
+        _ => scratch(),
+    });
+    let draft = read(&run, "00-a_one.md");
+    assert!(
+        draft.starts_with("<!-- a/one — DRAFT: this member has not finished -->\n\nONLY REVIEW"),
+        "{}",
+        draft.chars().take(120).collect::<String>()
+    );
+    assert!(read(&run, "00-a_one.md.partial").starts_with("SCRATCH"));
+
+    let dir = TempDir::new().unwrap();
+    let (run, _, _) = killed_run(dir.path(), 4, move |i| match i {
+        0 => scratch(),
+        1 => review("FIRST REVIEW ", 3000),
+        _ => review("SECOND REVIEW ", 9000),
+    });
+    let draft = read(&run, "00-a_one.md");
+    assert!(
+        draft.contains("SECOND REVIEW") && !draft.contains("FIRST REVIEW"),
+        "the reply's file holds an older draft: {}",
+        draft.chars().take(120).collect::<String>()
+    );
+    // Both files hold the same scrubbed text.
+    let partial = read(&run, "00-a_one.md.partial");
+    assert!(partial.starts_with("SECOND REVIEW") && draft.ends_with(&format!("\n\n{partial}\n")));
+}
+
+const CLEAN_REVIEW: &str = "## A. FATAL\nNONE\n## B. WRONG\nNONE\n## C. MISSING\nNONE\n\
+                            ## D. SIMPLER\nNONE\n## E. VERDICT\nShip: nothing found.";
+
+/// How many chat requests a mock saw.
+fn chats(seen: &Recorded) -> usize {
+    let seen = seen.lock().unwrap();
+    seen.iter().filter(|b| b.contains("messages")).count()
+}
+
+/// A review that finds nothing is about a hundred characters. In the task's format it is delivered from
+/// the first round; the same text for a task with other headings is re-prompted and rejected.
+#[test]
+fn a_clean_review_in_the_tasks_format_is_delivered_without_a_reprompt() {
+    let (port, seen) = serve(mock(|_| reply(CLEAN_REVIEW)));
+    let run = |task| {
+        council(
+            port,
+            &["-m", "a/one", "--task", task, "--progress", "false"],
+        )
+    };
+
+    let r = run("design-review");
+    let m = r.manifest();
+    assert_eq!(r.code(), 0, "{m}");
+    assert_eq!(m["members"][0]["status"], "delivered", "{m}");
+    assert_eq!(m["members"][0]["terminated_by"], "answer", "{m}");
+    assert_eq!(chats(&seen), 1, "a compliant review was re-prompted");
+
+    let r = run("ask");
+    let m = r.manifest();
+    assert_eq!(r.code(), 6, "{m}");
+    assert_eq!(m["members"][0]["terminated_by"], "short_reply", "{m}");
+    assert_eq!(chats(&seen), 1 + 3, "one attempt and two re-prompts");
+}
+
+/// The same review held when `--max-usd` stops the member is delivered too: the stop judges
+/// the text in hand by the floor the gate uses.
+#[test]
+fn a_clean_review_in_hand_when_the_cap_stops_the_member_is_delivered() {
+    let (port, seen) = serve(mock(|_| draft_and_search(CLEAN_REVIEW)));
+    let r = council(
+        port,
+        &[
+            "-m",
+            "a/one",
+            "--task",
+            "design-review",
+            "--max-usd",
+            "0.005",
+        ],
+    );
+    let m = r.manifest();
+    assert_eq!(m["members"][0]["status"], "delivered", "{m}");
+    assert_eq!(m["members"][0]["terminated_by"], "max_usd", "{m}");
+    assert_eq!(chats(&seen), 1);
+}
+
+/// A mock whose chat rounds differ by position: `round` gets the index of each chat request.
+fn nth(round: impl Fn(usize) -> (u16, String) + Send + Sync + 'static) -> Handler {
+    let n = std::sync::atomic::AtomicUsize::new(0);
+    mock(move |_| round(n.fetch_add(1, std::sync::atomic::Ordering::SeqCst)))
+}
+
+/// A final reply in the task's format, shorter than the text of an earlier round, is the reply:
+/// after a longer finished text beside a search, and after a longer text cut off at the output
+/// limit.
+#[test]
+fn a_short_reply_in_the_tasks_format_replaces_a_longer_earlier_text() {
+    let cut_off = || {
+        let body = serde_json::json!({
+            "choices": [{"finish_reason": "length", "message": {
+                "content": "EARLIER ".to_string() + &"x".repeat(3000)}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.01}
+        });
+        (200, body.to_string())
+    };
+    let finished = || draft_and_search(&("EARLIER ".to_string() + &"x".repeat(500)));
+    for (what, first) in [("finished", finished()), ("cut off", cut_off())] {
+        let (port, seen) = serve(nth(move |i| match i {
+            0 => first.clone(),
+            _ => reply(CLEAN_REVIEW),
+        }));
+        let r = council(port, &["-m", "a/one", "--task", "design-review"]);
+        let one = &r.manifest()["members"][0];
+        assert_eq!(one["status"], "delivered", "{what}: {one}");
+        assert_eq!(one["terminated_by"], "answer", "{what}: {one}");
+        assert_eq!(chats(&seen), 2, "{what}: the review was re-prompted");
+        let reply = r.read("00-a_one.md");
+        assert!(
+            reply.contains("## E. VERDICT") && !reply.contains("EARLIER"),
+            "{what}: {reply}"
+        );
+    }
+}
+
+/// The other order: a longer final text that is neither in the task's format nor long enough
+/// leaves an earlier review in the task's format in place.
+#[test]
+fn a_review_in_the_tasks_format_survives_a_longer_text_that_is_not_a_reply() {
+    let (port, seen) = serve(nth(|i| match i {
+        0 => draft_and_search(CLEAN_REVIEW),
+        _ => reply(&"The search confirms the review above. ".repeat(4)),
+    }));
+    let r = council(port, &["-m", "a/one", "--task", "design-review"]);
+    let one = &r.manifest()["members"][0];
+    assert_eq!(one["status"], "delivered", "{one}");
+    assert_eq!(chats(&seen), 2, "{one}");
+    assert!(r.read("00-a_one.md").contains("## E. VERDICT"));
+}
+
+/// A final reply that repeats the text already in the partial leaves no partial behind.
+#[test]
+fn a_final_reply_that_repeats_the_flushed_draft_leaves_no_partial() {
+    let (port, _) = serve(nth(|i| match i {
+        0 => draft_and_search(&prose()),
+        _ => reply(&prose()),
+    }));
+    let r = council(port, &["-m", "a/one"]);
+    assert_eq!(r.manifest()["members"][0]["status"], "delivered");
+    assert!(r.read("00-a_one.md").contains("## A. ANSWER"));
+    assert!(!r.dir.path().join("run/00-a_one.md.partial").exists());
+}
+
+/// A draft over `min_reply_chars` only by its padding is no reply when a limit stops the
+/// member: the rejection names the spending limit or the time limit.
+#[test]
+fn a_padded_draft_in_hand_when_a_limit_stops_the_member_is_rejected_for_the_limit() {
+    let padded = "PADDED".to_string() + &" ".repeat(600) + "DRAFT";
+    for (args, reason, code) in [
+        (["--max-usd", "0.005"], "max_usd", 7),
+        (["--max-seconds", "2"], "budget", 6),
+    ] {
+        let padded = padded.clone();
+        let (port, _) = serve(Arc::new(move |path: &str, _: &str| {
+            if is_free_probe(path) {
+                return (200, r#"{"data":{}}"#.to_string());
+            }
+            if path.contains("/llm/context") {
+                // Longer than `--max-seconds`.
+                std::thread::sleep(std::time::Duration::from_secs(6));
+                return search_hit();
+            }
+            draft_and_search(&padded)
+        }));
+        let r = council(port, &[&["-m", "a/one"][..], &args].concat());
+        let one = &r.manifest()["members"][0];
+        assert_eq!(one["reason"], reason, "{one}");
+        assert_eq!(one["terminated_by"], reason, "{one}");
+        assert_eq!(r.code(), code, "{}", r.stderr());
+        assert!(r.read("00-a_one.md").contains("PADDED"), "{one}");
+    }
+}
+
+/// A response the provider asks to have retried leaves its text in hand; the retry is then
+/// cut off, empty, at the highest output limit. The member ends truncated.
+#[test]
+fn a_retried_rounds_text_in_hand_does_not_hide_a_truncation_at_the_output_limit() {
+    let round = |finish: &str, content: &str| {
+        let body = serde_json::json!({
+            "choices": [{"finish_reason": finish, "message": {"content": content}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.01}
+        });
+        (200, body.to_string())
+    };
+    let (port, _) = serve(nth(move |i| match i {
+        0 => round("error", &("RETRIED ".to_string() + &"x".repeat(600))),
+        _ => round("length", ""),
+    }));
+    let r = council(port, &["-m", "a/one", "--max-tokens", "128000"]);
+    let one = &r.manifest()["members"][0];
+    assert_eq!(one["reason"], "truncated", "{one}");
+    assert_eq!(one["terminated_by"], "truncated_at_cap", "{one}");
+    assert_eq!(one["action"], "none", "{one}");
+    assert!(r.read("00-a_one.md").contains("RETRIED"), "{one}");
+}
+
+/// A member with a rate whose response carries a search call and reports no tokens is billed
+/// the estimate of one request, which here reaches `--max-usd`. A response that reports its
+/// tokens is billed for them and the run goes on.
+#[test]
+fn a_rated_round_that_reports_no_tokens_is_counted_against_max_usd() {
+    for (usage, chats_sent, ends) in [
+        (serde_json::json!({}), 1, "max_usd"),
+        (
+            serde_json::json!({"input_tokens": 10, "output_tokens": 5}),
+            4,
+            "answer",
+        ),
+    ] {
+        let (port, seen) = serve(mock(move |body| {
+            if body.contains("tool_result") {
+                return anthropic_reply(&prose());
+            }
+            let body = serde_json::json!({
+                "model": "claude-opus-5-5", "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": "c1", "name": "search",
+                             "input": {"query": "q"}}],
+                "usage": usage
+            });
+            (200, body.to_string())
+        }));
+        let r = council_rated(
+            port,
+            r#"{"rates":{"anthropic/claude-opus-5.5":[5,25],"b/two":[5,25]}}"#,
+            &["--concurrency", "1", "--max-usd", "0.5"],
+        );
+        let m = r.manifest();
+        assert_eq!(chats(&seen), chats_sent, "{m}");
+        for one in m["members"].as_array().unwrap() {
+            assert_eq!(one["terminated_by"], ends, "{m}");
+        }
+    }
+}
+
+/// Text beside a search call, with tokens and no price: a billed OpenRouter round that
+/// `--max-usd` cannot count.
+fn unpriced_draft_and_search(text: &str) -> (u16, String) {
+    (
+        200,
+        serde_json::json!({
+            "choices": [{"finish_reason": "tool_calls", "message": {
+                "content": text, "tool_calls": [{"id": "c1", "function":
+                    {"name": "search", "arguments": "{\"query\":\"q\"}"}}]}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 5}
+        })
+        .to_string(),
+    )
+}
+
+/// Under `--max-usd` an unpriced round ends the member before its next request or search, with
+/// a reason of its own and its text kept; a review already in hand is delivered. The default
+/// limit stops it the same way.
+#[test]
+fn an_unpriced_round_under_a_cap_stops_the_member_and_keeps_its_text() {
+    let serve_round_one = |text: String| {
+        serve(mock(move |body| {
+            if answered(body) {
+                reply(&prose())
+            } else {
+                unpriced_draft_and_search(&text)
+            }
+        }))
+    };
+    let (port, seen) = serve_round_one("HALF A REVIEW".into());
+    let r = council(port, &["-m", "a/one", "--max-usd", "5"]);
+    let m = r.manifest();
+    let one = &m["members"][0];
+    assert_eq!(r.code(), 6, "{m}");
+    assert_eq!(one["reason"], "unpriced_round", "{m}");
+    assert_eq!(one["terminated_by"], "unpriced_round", "{m}");
+    assert_eq!(
+        one["error"],
+        "round 1 reported no price, so --max-usd cannot limit this member"
+    );
+    assert_eq!(one["action"], "none", "{m}");
+    assert_eq!(chats(&seen), 1, "a round was sent past the unpriced one");
+    assert_eq!(m["brave"]["sent"], 0, "a search was sent past it: {m}");
+    assert!(r.read("00-a_one.md").contains("HALF A REVIEW"));
+    assert!(!str_of(&m["hint"]).contains("--max-usd"), "{m}");
+
+    let r = council(port, &["-m", "a/one"]);
+    let m = r.manifest();
+    assert_eq!(m["members"][0]["reason"], "unpriced_round", "{m}");
+    assert_eq!(
+        chats(&seen),
+        1 + 1,
+        "the default limit let the member go on"
+    );
+
+    let (port, seen) = serve_round_one(prose());
+    let r = council(port, &["-m", "a/one", "--max-usd", "5"]);
+    let m = r.manifest();
+    assert_eq!(m["members"][0]["status"], "delivered", "{m}");
+    assert_eq!(m["members"][0]["terminated_by"], "unpriced_round", "{m}");
+    assert_eq!(chats(&seen), 1);
+
+    // A round the provider asks to have retried is billed as well: it is not sent again.
+    let (port, seen) = serve(mock(|_| {
+        (
+            200,
+            serde_json::json!({
+                "choices": [{"finish_reason": "error", "message": {"content": "CUT OFF"}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 5}
+            })
+            .to_string(),
+        )
+    }));
+    let r = council(port, &["-m", "a/one", "--max-usd", "5"]);
+    let m = r.manifest();
+    assert_eq!(m["members"][0]["reason"], "unpriced_round", "{m}");
+    assert_eq!(chats(&seen), 1, "an unpriced round was retried");
+}
+
+/// A round of a member with a rate that reports no tokens is billed an estimate, so it does
+/// not stop the member under a `--max-usd` the estimate leaves room in.
+#[test]
+fn an_unreported_round_of_a_rated_member_does_not_stop_it_under_a_cap() {
+    let (port, seen) = serve(mock(|body| {
+        if body.contains("tool_result") {
+            anthropic_reply(&prose())
+        } else {
+            (
+                200,
+                serde_json::json!({
+                    "model": "claude-opus-5-5", "stop_reason": "tool_use",
+                    "content": [{"type": "tool_use", "id": "c1", "name": "search",
+                                 "input": {"query": "q"}}],
+                    "usage": {}
+                })
+                .to_string(),
+            )
+        }
+    }));
+    let r = council_rated(
+        port,
+        r#"{"rates":{"anthropic/claude-opus-5.5":[5,25],"b/two":[5,25]}}"#,
+        &["--max-usd", "5"],
+    );
+    let m = r.manifest();
+    assert_eq!(r.code(), 0, "{m}");
+    for one in m["members"].as_array().unwrap() {
+        assert_eq!(one["status"], "delivered", "{m}");
+        assert_eq!(one["cost"]["source"], "computed_partial", "{m}");
+    }
+    assert_eq!(chats(&seen), 4, "two members, two rounds each");
+}
+
+// `@fast` with no Anthropic key: every seat is on OpenRouter, the Haiku seat under the name it
+// was given.
+#[test]
+fn the_fast_panel_needs_the_openrouter_key_alone() {
+    let (port, _) = serve(mock(|_| reply(&prose())));
+    let dir = TempDir::new().unwrap();
+    let out = bx("openrouter", port, dir.path())
+        .args(["council", "SUBJECT", "-m", "@fast", "--dry-run"])
+        .bounded_output();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let members = plan["members"].as_array().unwrap();
+    assert_eq!(members.len(), 4, "{plan}");
+    assert!(
+        members.iter().all(|m| m["transport"] == "openrouter"),
+        "{plan}"
+    );
+    assert_eq!(members[3]["model"], "openrouter:anthropic/claude-haiku-5.5");
+}
+
+// A panel whose one fault is a direct member with no rate, then the same panel rated.
+#[test]
+fn doctor_fails_a_panel_whose_direct_member_has_no_rate() {
+    let panel = r#"{"panels": {"default": ["anthropic/claude-x"]}}"#;
+    for (slugs, ok) in [(&[][..], false), (&["anthropic/claude-x"][..], true)] {
+        let dir = TempDir::new().unwrap();
+        priced(dir.path(), panel, slugs);
+        let out = bx("anthropic", 1, dir.path())
+            .args(["council", "doctor"])
+            .bounded_output();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["ok"], ok, "{v}");
+        assert_eq!(out.status.code(), Some(if ok { 0 } else { 2 }), "{v}");
+        let cost = v["panel"][0]["cost"].as_str().unwrap();
+        assert_eq!(cost.contains("a run refuses it"), !ok, "{cost}");
+    }
+}
+
+// zdr on and off: the text names the setting only while zero retention is requested.
+#[test]
+fn doctor_names_the_account_setting_strict_zero_retention_needs() {
+    for (config, on) in [("{}", true), (r#"{"zdr": false}"#, false)] {
+        let dir = TempDir::new().unwrap();
+        priced(dir.path(), config, &[]);
+        let out = bx_in(dir.path())
+            .args(["council", "doctor", "--format", "text"])
+            .bounded_output();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(text.contains("\"ZDR only\""), on, "{config}: {text}");
+    }
+}
+
+/// Covers two lines of `doctor`'s text that need a setting: a search price from `council.json`,
+/// and a provider base URL that is refused.
+#[test]
+fn doctor_text_shows_a_configured_search_price_and_a_refused_base_url() {
+    let dir = TempDir::new().unwrap();
+    priced(dir.path(), r#"{"brave_price_per_call_usd": 0.004}"#, &[]);
+    let out = bx_in(dir.path())
+        .env("BX_COUNCIL_OPENROUTER_BASE_URL", "http://example.test")
+        .args(["council", "doctor", "--format", "text"])
+        .bounded_output();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("$0.004 per search (from council.json)"),
+        "{text}"
+    );
+    let refused = text
+        .lines()
+        .find(|l| l.starts_with("  base URL    "))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(refused.contains("not allowed"), "{refused}");
+}
+
+/// Covers the text form of a run `prune` keeps for its lock.
+#[test]
+fn prune_text_names_a_run_it_keeps_for_its_lock() {
+    let dir = TempDir::new().unwrap();
+    let id = "20260101-120000-aaaaaa";
+    // Our own pid and no `locked` line: the holder counts as alive.
+    aged_locked_run(dir.path(), id, &lock_text(true, false));
+    let out = bx_in(dir.path())
+        .args(["council", "prune", "--format", "text"])
+        .bounded_output();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains(&format!("kept {id}: locked")), "{text}");
+}
+
+/// `doctor` refuses the `council.json` a run refuses, with every key set. With no Brave Search
+/// API key it exits 2 only when the run would search: by default and under `--tools auto`, and
+/// not under `--tools none` or a task with `grounded: false`.
+#[test]
+fn doctor_refuses_the_config_and_wants_the_brave_key_as_a_run_does() {
+    let dir = TempDir::new().unwrap();
+    let doctor = |config: &str, brave: bool, args: &[&str]| {
+        priced(dir.path(), config, &[]);
+        let mut c = bx_in(dir.path());
+        c.args(["council", "doctor", "--via", "openrouter"])
+            .args(args)
+            .env("OPENROUTER_API_KEY", "sk-or-v1-mocktoken");
+        if brave {
+            c.env("BRAVE_SEARCH_API_KEY", "brave-mock-token");
+        }
+        let out = c.bounded_output();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert_eq!(doctor("{}", true, &[]).0, Some(0));
+    for (bad, named) in [
+        (r#"{"max_usd": 0}"#, "max_usd"),
+        (r#"{"title": "a\u0007b"}"#, "title"),
+    ] {
+        let (code, err) = doctor(bad, true, &[]);
+        assert_eq!(code, Some(2), "{bad}: {err}");
+        assert!(err.contains(named), "{bad}: {err}");
+    }
+    std::fs::create_dir_all(dir.path().join("brave-search/council")).unwrap();
+    std::fs::write(
+        dir.path().join("brave-search/council/quiet.md"),
+        "---\ngrounded: false\n---\nReview {doc}\n",
+    )
+    .unwrap();
+    for (args, code) in [
+        (&[][..], 2),
+        (&["--tools", "none"][..], 0),
+        (&["--task", "quiet"][..], 0),
+        (&["--task", "quiet", "--tools", "auto"][..], 2),
+    ] {
+        let (got, err) = doctor("{}", false, args);
+        assert_eq!(got, Some(code), "{args:?}: {err}");
+    }
+}
+
+/// A routing suffix belongs to OpenRouter. A direct provider is sent the id as written, so its
+/// model list refuses `:nitro` before the run. The member comes from a panel, and the refusal
+/// does not say `-m`.
+#[test]
+fn a_routing_suffix_on_a_direct_provider_is_refused_by_its_model_list() {
+    let (port, seen) = serve(Arc::new(|path: &str, _: &str| {
+        if path.contains("/v1/models/") {
+            (404, "{}".into())
+        } else if path.contains("/v1/models") {
+            (200, r#"{"data":[{"id":"claude-good"}]}"#.into())
+        } else {
+            anthropic_reply(&prose())
+        }
+    }));
+    let dir = TempDir::new().unwrap();
+    priced(
+        dir.path(),
+        r#"{"panels": {"default": ["anthropic/claude-good:nitro"]}}"#,
+        &["anthropic/claude-good:nitro"],
+    );
+    let out = bx("anthropic", port, dir.path())
+        .args(["council", "the subject", "--progress", "false"])
+        .bounded_output();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("anthropic does not serve `claude-good:nitro`"),
+        "{err}"
+    );
+    assert!(!err.contains("-m"), "{err}");
+    assert!(
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b.contains("\"messages\"")),
+        "a request was sent"
+    );
 }

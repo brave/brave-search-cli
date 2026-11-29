@@ -57,26 +57,30 @@ windows-arm64:
 .PHONY: dist-all
 dist-all: linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64 windows-arm64
 
-# `&&` throughout: any failed step stops before the tag. Runs from a clean main equal to
-# origin/main; the atomic push lands both refs or neither, and a refused one is undone locally.
+# Runs from a clean main equal to origin/main. `set -e` stops at the first failed step. A failed
+# check or commit restores Cargo.toml and Cargo.lock, and a failed tag or push undoes the local
+# commit and tag. The atomic push lands both refs or neither.
 .PHONY: release
 release:
 ifndef NEW_VERSION
 	$(error Usage: make release NEW_VERSION=v0.5.0)
 endif
-	@printf '%s\n' "$(NEW_VERSION)" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "NEW_VERSION must be vX.Y.Z (got $(NEW_VERSION))" >&2; exit 1; } && \
-	branch=$$(git rev-parse --abbrev-ref HEAD) && \
-	[ "$$branch" = "main" ] || { echo "release runs from main, not $$branch" >&2; exit 1; } && \
-	[ -z "$$(git status --porcelain)" ] || { echo "working tree is not clean" >&2; exit 1; } && \
-	git fetch -q origin main && \
-	[ "$$(git rev-parse HEAD)" = "$$(git rev-parse origin/main)" ] || { echo "main is not origin/main; pull first" >&2; exit 1; } && \
-	version=$$(echo "$(NEW_VERSION)" | sed 's/^v//') && \
-	sed -i.bak 's/^version = ".*"/version = "'$$version'"/' Cargo.toml && rm Cargo.toml.bak && \
-	cargo check --quiet && \
-	git add Cargo.toml Cargo.lock && \
-	git commit -m "release $(NEW_VERSION)" && \
-	git tag "$(NEW_VERSION)" && \
-	{ git push --atomic origin main "$(NEW_VERSION)" || { git tag -d "$(NEW_VERSION)" && git reset -q --keep HEAD~1; echo "push refused; local release commit and tag undone" >&2; exit 1; }; }
+	@set -e; \
+	fail() { echo "$$*" >&2; exit 1; }; \
+	printf '%s\n' "$(NEW_VERSION)" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+' || fail "NEW_VERSION must be vX.Y.Z (got $(NEW_VERSION))"; \
+	branch=$$(git rev-parse --abbrev-ref HEAD); \
+	[ "$$branch" = "main" ] || fail "release runs from main, not $$branch"; \
+	[ -z "$$(git status --porcelain)" ] || fail "working tree is not clean"; \
+	git fetch -q origin main; \
+	[ "$$(git rev-parse HEAD)" = "$$(git rev-parse origin/main)" ] || fail "main is not origin/main; pull first"; \
+	! git rev-parse -q --verify "refs/tags/$(NEW_VERSION)" >/dev/null || fail "tag $(NEW_VERSION) exists"; \
+	version=$$(echo "$(NEW_VERSION)" | sed 's/^v//'); \
+	sed -i.bak 's/^version = ".*"/version = "'$$version'"/' Cargo.toml; \
+	rm Cargo.toml.bak; \
+	{ cargo check --quiet && git add Cargo.toml Cargo.lock && git commit -m "release $(NEW_VERSION)"; } || \
+	  { git checkout -q HEAD -- Cargo.toml Cargo.lock; fail "check or commit failed; Cargo.toml and Cargo.lock restored"; }; \
+	{ git tag "$(NEW_VERSION)" && git push --atomic origin main "$(NEW_VERSION)"; } || \
+	  { git tag -d "$(NEW_VERSION)" >/dev/null 2>&1 || true; git reset -q --keep HEAD~1; fail "tag or push failed; local release commit and tag undone"; }
 
 .PHONY: clean
 clean:

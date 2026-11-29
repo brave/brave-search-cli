@@ -1,36 +1,36 @@
-//! The one tool: `search`, backed by `POST /res/v1/llm/context`.
+//! The only tool, `search`, backed by `POST /res/v1/llm/context`.
 //!
-//! Nothing here returns an error into the loop: every failure renders a marker, and grounding is
-//! decided by the `Found` variant, never by sniffing the string (a real title can start with `(`).
+//! A failed search is a `Found` variant that renders as a marker for the model, and the caller
+//! decides grounding by the variant.
 
 use serde_json::{Value, json};
 use std::hash::BuildHasher;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::query::build_json_body;
 
 use super::util::{sanitize, truncate};
 use crate::api::Resp;
 
-/// Brave's limits on `q`: 1–400 characters, at most 50 words. Over them, every retry 422s too.
-const MAX_QUERY_CHARS: usize = 400;
-const MAX_QUERY_WORDS: usize = 50;
+/// A query is cut to these, because the Brave Search API answers an over-long one with a 422.
+const MAX_QUERY_CHARS: usize = 600;
+const MAX_QUERY_WORDS: usize = 75;
 const RESULT_COUNT: u32 = 10;
-/// One tool result, in characters of up to 4 bytes each. It is re-sent every remaining round, so
-/// it is a bound, not a target.
+/// The limit on one search result, in JSON-encoded characters of up to 4 bytes each. The first
+/// entry's URL, title and framing can exceed it. A result stays in every later round.
 pub(super) const MAX_RESULT_CHARS: usize = 64 * 1024;
-/// Sources reach the manifest on stdout, the calling agent's context, so they are bounded.
+/// The most source URLs per member, because they can reach the manifest on stdout.
 pub(super) const MAX_SOURCES: usize = 64;
-/// Generous for any citation; a longer URL or title is not one.
+/// Generous for a citation; a longer URL is dropped.
 pub(super) const MAX_URL_CHARS: usize = 2_048;
 const MAX_TITLE_CHARS: usize = 512;
-/// Retries per query: waiting is cheap next to answering ungrounded.
+/// Retries per search, because a wait costs less than an ungrounded reply.
 const MAX_SEARCH_RETRIES: u32 = 2;
-/// The least time a retry must leave for its search; the search itself takes what is left.
+/// The least time that must remain after a retry's wait, for the search itself.
 const SEARCH_GRACE: Duration = Duration::from_secs(5);
 
-/// Snippets per result. `cap_snippets` bounds their content; this bounds the array around it.
+/// Snippets read per entry. `cap_snippets` limits their text, and this limits their number.
 const MAX_SNIPPETS: usize = 128;
 
 pub struct Tool<'a> {
@@ -42,29 +42,29 @@ pub struct Tool<'a> {
     /// The Brave status that made search unavailable, shared by the whole run; 0 while search
     /// works. A refused key or a spent quota answers every later search the same way, so none is
     /// sent after it.
-    pub down: &'a std::sync::atomic::AtomicU16,
+    pub down: &'a AtomicU16,
 }
 
 pub enum Found {
-    /// Real retrieved content, with the URLs it came from.
+    /// Retrieved content, with the URLs it came from.
     Text(String, Vec<String>),
-    /// A correct answer that grounds nothing: nothing on the web for this term.
+    /// A successful search that returned nothing to read.
     Empty,
-    /// A fault — transport or API. The only case that counts against the member.
+    /// A failed search: a network fault or an API error.
     Failed(String),
-    /// Brave refused the key or the quota is spent; no search can succeed for the rest of the run.
+    /// The key, the plan or the quota was refused: no search can succeed for the rest of the run.
     Unavailable(u16),
 }
 
 impl Found {
-    /// Consumes the result: its one consumer moves it into the conversation.
+    /// Takes `self`, because the caller moves the text into the conversation.
     pub fn render(self) -> String {
         match self {
             Found::Text(body, _) => body,
             Found::Empty => "(no results)".into(),
             Found::Failed(m) => m,
             Found::Unavailable(s) => format!(
-                "(search unavailable: HTTP {s} — no search can run; answer now from what you have)"
+                "(search unavailable: HTTP {s}; no search can run; answer now from what you have)"
             ),
         }
     }
@@ -74,14 +74,13 @@ impl Found {
     }
 }
 
-/// Reads the query from whichever of the three key spellings the model used. Other keys are
-/// ignored, since none changes the query; with no recognised key the call is refused rather
-/// than guessed at.
+/// The query, from the first of `query`, `q` and `search_query` that holds a non-empty string.
+/// Other keys are ignored. With none of the three, the `Err` is a marker for the model.
 pub fn extract_query(args: &str) -> Result<String, String> {
-    // The de-fanged parser: under `raw_value`, serde_json's private token key would substitute
-    // keys the model never wrote.
+    // `parse_json`, because under `raw_value` serde_json's own parser rewrites an object keyed by
+    // its private token.
     let v = crate::query::parse_json(args.trim())
-        .map_err(|_| "(malformed tool arguments — send valid JSON)".to_string())?;
+        .map_err(|_| "(malformed tool arguments; send valid JSON)".to_string())?;
     // Arguments encoded twice arrive as a string holding the object.
     let v = match v {
         Value::String(s) => crate::query::parse_json(&s).unwrap_or(Value::String(s)),
@@ -94,7 +93,7 @@ pub fn extract_query(args: &str) -> Result<String, String> {
         .iter()
         .find_map(|k| Some(obj.get(*k)?.as_str()?.trim()).filter(|q| !q.is_empty()))
         .map(clamp)
-        .ok_or_else(|| r#"(no query — send {"query": "…"})"#.into())
+        .ok_or_else(|| r#"(no query; send {"query": "…"})"#.into())
 }
 
 fn clamp(q: &str) -> String {
@@ -103,26 +102,26 @@ fn clamp(q: &str) -> String {
 }
 
 impl Tool<'_> {
-    /// Bounded by `--timeout` and by the member's remaining budget, whichever is nearer.
+    /// Each request is bounded by `--timeout` or the member's remaining time, whichever is shorter.
     ///
-    /// Returns the marker and whether the call was billable: a 200, as Brave bills only
-    /// successful responses. A timeout on a query Brave did serve goes uncounted, at most once
-    /// per search.
+    /// Returns the result and whether the search is billed: only a 200 is. A request that times out
+    /// after the API served it is billed and goes uncounted, at most once per search.
     pub fn search(&self, query: &str, budget_left: Duration) -> (Found, bool) {
-        let down = self.down.load(Ordering::Relaxed);
-        if down != 0 {
-            return (Found::Unavailable(down), false);
-        }
         let body = json!({"q": query, "count": RESULT_COUNT}).to_string();
         let headers = [("X-Subscription-Token", self.key.to_string())];
         let url = format!("{}/res/v1/llm/context", self.base);
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let mut attempt = 0;
         loop {
+            // Checked on every attempt, because another member may have set it during the wait.
+            let down = self.down.load(Ordering::Relaxed);
+            if down != 0 {
+                return (Found::Unavailable(down), false);
+            }
             let left = budget_left.saturating_sub(started.elapsed());
             if left.is_zero() {
                 return (
-                    Found::Failed("(search error: budget exhausted)".into()),
+                    Found::Failed("(search error: time limit reached)".into()),
                     false,
                 );
             }
@@ -134,10 +133,10 @@ impl Tool<'_> {
                 super::MAX_BODY,
                 self.timeout.min(left),
             );
-            // Retried: a rate limit, a server fault, or a dial that never reached Brave. None
-            // is billed, and answering ungrounded is what the retry exists to prevent.
+            // A rate limit, a server fault and a dial that never reached the API are retried. None
+            // of them is billed.
             let (marker, asked) = match sent {
-                Ok(r) if r.status == 200 && r.oversized() => {
+                Ok(r) if r.status == 200 && r.oversized => {
                     return (
                         Found::Failed("(search error: response too large)".into()),
                         true,
@@ -158,7 +157,9 @@ impl Tool<'_> {
                     );
                 }
                 Err(e) => {
-                    let marker = format!("(search error: {})", first_line(&e.to_string()));
+                    // Uncut, because a cut before redaction could leave part of a secret.
+                    let text = e.to_string();
+                    let marker = format!("(search error: {})", text.lines().next().unwrap_or(""));
                     if !crate::api::is_retryable(&e) {
                         return (Found::Failed(marker), false);
                     }
@@ -166,7 +167,7 @@ impl Tool<'_> {
                 }
             };
             let wait = retry_wait(asked);
-            // Against the clock now: the request may have spent most of it.
+            // Measured again, because the request may have used most of the time left.
             if attempt == MAX_SEARCH_RETRIES
                 || !worth_waiting(wait, budget_left.saturating_sub(started.elapsed()))
             {
@@ -178,40 +179,44 @@ impl Tool<'_> {
     }
 }
 
-/// A refused key, an invalid token or a spent plan: no wait clears them, so search stays off.
-/// An over-long query also 422s, so the code decides, not the status.
-fn latches(r: &Resp) -> bool {
-    let code = |want: &str| {
-        crate::query::parse_json_slice(&r.body).is_ok_and(|v| v["error"]["code"] == want)
-    };
-    match r.status {
-        401..=403 => true,
-        422 => code("SUBSCRIPTION_TOKEN_INVALID"),
-        429 => code("QUOTA_LIMITED"),
-        _ => false,
-    }
+/// Whether a response means no later search can succeed: a refused key, a plan without this
+/// endpoint, or a spent quota. Statuses 401 to 403 always do. For any other status the error code
+/// decides, because a 422 can also be an over-long query.
+pub(super) fn latches(r: &Resp) -> bool {
+    matches!(r.status, 401..=403)
+        || crate::query::parse_json(&r.body).is_ok_and(|v| {
+            matches!(
+                v["error"]["code"].as_str(),
+                Some(
+                    "SUBSCRIPTION_TOKEN_INVALID"
+                        | "SUBSCRIPTION_NOT_FOUND"
+                        | "RESOURCE_NOT_ALLOWED"
+                        | "OPTION_NOT_IN_PLAN"
+                        | "QUOTA_LIMITED"
+                        | "USAGE_LIMIT_EXCEEDED"
+                        | "CREDIT_EXHAUSTED"
+                )
+            )
+        })
 }
 
-/// What was asked, or a second, plus up to a second of jitter: Brave sends no `Retry-After`,
-/// so members that collided on a one-per-second key would otherwise collide again.
+/// The wait the response asked for, or one second without a `Retry-After`, plus up to a second of
+/// jitter. The jitter spreads out members that hit a rate limit together.
 pub(super) fn retry_wait(asked: Option<Duration>) -> Duration {
     let jitter = std::collections::hash_map::RandomState::new().hash_one(()) % 1000;
-    asked.unwrap_or(Duration::from_secs(1)) + Duration::from_millis(jitter)
+    asked
+        .unwrap_or(Duration::from_secs(1))
+        .saturating_add(Duration::from_millis(jitter))
 }
 
-/// Whether a wait leaves room for the search it is for: at most half the clock, and a search's
-/// grace after it.
+/// Whether a wait leaves time for the search after it: the wait is at most half the time left, and
+/// more than `SEARCH_GRACE` remains after it.
 pub(super) fn worth_waiting(wait: Duration, left: Duration) -> bool {
     wait.saturating_mul(2) <= left && wait.saturating_add(SEARCH_GRACE) < left
 }
 
-/// The whole first line: cutting could leave a greppable half of a secret.
-fn first_line(s: &str) -> String {
-    s.lines().next().unwrap_or_default().to_string()
-}
-
-/// The ISO day among `sources[url].age`'s spellings of one instant: absolute, and it does not go
-/// stale like "76 days ago". Matched by shape, since the order is the provider's.
+/// The `YYYY-MM-DD` entry of `sources[url].age`, which gives one date in several forms. It does not
+/// go out of date as "76 days ago" does. Found by shape, at any position.
 fn iso_day(age: &Value) -> Option<&str> {
     age.as_array()?.iter().find_map(|v| {
         let s = v.as_str()?;
@@ -226,8 +231,8 @@ fn iso_day(age: &Value) -> Option<&str> {
     })
 }
 
-/// Neutralises every string in a value, keys included: local results pass through without a
-/// schema, so any leaf can carry a closing tag.
+/// Applies `neutralise` to every string in a value, keys included. Local results pass through
+/// without a schema, so any string can hold a closing tag.
 fn clean(v: &mut Value) {
     match v {
         Value::String(s) => *s = neutralise(s),
@@ -245,19 +250,18 @@ fn clean(v: &mut Value) {
     }
 }
 
-/// What one character costs inside a JSON document. `sanitize` leaves no control but these, so
-/// every escape is two characters.
+/// The length of one character in a JSON string. `sanitize` leaves no control character but `\n`
+/// and `\t`, so every escape is two characters.
 fn escaped_cost(c: char) -> usize {
-    usize::from(matches!(c, '"' | '\\' | '\n' | '\r' | '\t')) + 1
+    usize::from(matches!(c, '"' | '\\' | '\n' | '\t')) + 1
 }
 
-/// What a string costs inside a JSON document.
+/// The length of a string's content once JSON-encoded.
 pub(super) fn encoded_len(s: &str) -> usize {
     s.chars().map(escaped_cost).sum()
 }
 
-/// Truncates to an *encoded* budget rather than a character count, so the cut piece fits the
-/// document the caller is building.
+/// Truncates to `budget` characters as JSON-encoded, then appends the truncation note.
 fn cut_encoded(s: &str, budget: usize) -> String {
     let (mut used, mut end) = (0usize, 0usize);
     for (i, ch) in s.char_indices() {
@@ -268,15 +272,15 @@ fn cut_encoded(s: &str, budget: usize) -> String {
         used += cost;
         end = i + ch.len_utf8();
     }
-    format!("{}\u{2026} [truncated]", &s[..end])
+    format!("{}{}", &s[..end], super::util::TRUNCATED)
 }
 
-/// Truncates snippets to a total encoded budget, cutting at most one. Bounding the content, not
-/// the serialized document, keeps the result parseable.
+/// Keeps snippets up to a total encoded `budget`, cutting at most one. Cutting the strings before
+/// they are serialized keeps the JSON valid.
 fn cap_snippets(snippets: Vec<String>, budget: usize) -> Vec<String> {
     let mut left = budget;
     let mut out = Vec::new();
-    for s in snippets.into_iter().take(MAX_SNIPPETS) {
+    for s in snippets {
         if left == 0 {
             break;
         }
@@ -287,14 +291,14 @@ fn cap_snippets(snippets: Vec<String>, budget: usize) -> Vec<String> {
     out
 }
 
-/// The provider's own shape, as JSON, with each page's date and the local results. Wrapped in
-/// `<search_results>` and neutralised: `serde_json` does not escape `/`, so a closing tag in a
-/// snippet would survive encoding.
+/// The JSON document the model reads: the generic results with each page's date, then the local
+/// results. It is wrapped in `<search_results>` and neutralized, because `serde_json` does not
+/// escape `/` and a closing tag in a snippet would survive encoding.
 pub(super) fn render(r: &Resp) -> Found {
-    let Ok(v) = crate::query::parse_json_slice(&r.body) else {
+    let Ok(mut v) = crate::query::parse_json(&r.body) else {
         return Found::Failed("(search error: unreadable response)".into());
     };
-    // No `grounding` is not an empty result set but something else answering: a proxy, a portal.
+    // A 200 with no `grounding` came from something else, such as a proxy or a captive portal.
     if !v["grounding"].is_object() {
         return Found::Failed("(search error: response carried no grounding)".into());
     }
@@ -305,7 +309,7 @@ pub(super) fn render(r: &Resp) -> Found {
     for item in v["grounding"]["generic"].as_array().into_iter().flatten() {
         // Raw, for the `sources` lookup, which is keyed by the URL as sent.
         let raw_url = item["url"].as_str().unwrap_or_default();
-        // Dropped, not cut: a truncated URL is a citation nobody can follow. This also bounds
+        // An over-long URL is dropped, because a truncated one cannot be followed. This also bounds
         // `Report::sources`.
         let url = if raw_url.chars().count() <= MAX_URL_CHARS {
             raw_url
@@ -322,12 +326,11 @@ pub(super) fn render(r: &Resp) -> Found {
             .map(neutralise)
             .filter(|s| !s.trim().is_empty())
             .collect();
-        // Evidence is text: a snippet, or a titled URL. A bare URL or title gives nothing to read.
+        // An entry needs a snippet, or a URL with a title. A bare URL or title is nothing to read.
         if snippets.is_empty() && (url.is_empty() || title.trim().is_empty()) {
             continue;
         }
-        // Bounded here, since the first entry is exempt from the running total. Neutralised
-        // first, so a cut can only split an inert `&lt;`.
+        // Each field has its own limit, because the first entry skips the running total.
         let cite = |s: &str, max| truncate(&neutralise(s), max);
         let entry = build_json_body(&[
             (
@@ -339,20 +342,18 @@ pub(super) fn render(r: &Resp) -> Found {
                 (!title.is_empty()).then(|| cite(title, MAX_TITLE_CHARS).into()),
             ),
             ("date", iso_day(&sources[raw_url]["age"]).map(Into::into)),
-            // Capped per entry, so one page can fill the budget but never overrun it.
             (
                 "snippets",
                 Some(cap_snippets(snippets, MAX_RESULT_CHARS).into()),
             ),
         ]);
         let len = entry.to_string().chars().count();
-        // The first entry always goes in, so one oversized page is not `(no results)`.
+        // The first entry always goes in, so one oversized page does not render as `(no results)`.
         if !results.is_empty() && used + len > MAX_RESULT_CHARS {
             break;
         }
         used += len;
         results.push(entry);
-        // Only pages the model received are cited.
         if !url.is_empty() && urls.len() < MAX_SOURCES {
             urls.push(url.to_string());
         }
@@ -366,25 +367,41 @@ pub(super) fn render(r: &Resp) -> Found {
             Value::Null | Value::Bool(_) | Value::Number(_) => true,
         }
     }
-    // Local results pass through verbatim, with no schema here, charged against what is left.
+    // Local results pass through with no schema, neutralized, and count against what is left.
+    let mut over = false;
     let mut local = |key: &str, shape: fn(&Value) -> bool| {
-        let mut x = v["grounding"][key].clone();
+        let mut x = v["grounding"][key].take();
         clean(&mut x);
+        if !shape(&x) || blank(&x) {
+            return None;
+        }
         let n = x.to_string().chars().count();
-        (shape(&x) && !blank(&x) && used + n <= MAX_RESULT_CHARS).then(|| {
+        let fits = used + n <= MAX_RESULT_CHARS;
+        over |= !fits;
+        fits.then(|| {
             used += n;
             x
         })
     };
     let map = local("map", Value::is_array);
-    let poi = local("poi", |_| true);
-    // After the local results: a place query answers with an empty `generic`.
+    let poi = local("poi", Value::is_object);
+    // Checked after the local results, because a place query can return an empty `generic`.
     if results.is_empty() && map.is_none() && poi.is_none() {
-        return Found::Empty;
+        return if over {
+            Found::Failed("(search error: response too large)".into())
+        } else {
+            Found::Empty
+        };
+    }
+    let places = map.iter().flat_map(|m| m.as_array().into_iter().flatten());
+    for u in places.chain(&poi).filter_map(|p| p["url"].as_str()) {
+        if !u.is_empty() && urls.len() < MAX_SOURCES && u.chars().count() <= MAX_URL_CHARS {
+            urls.push(u.to_string());
+        }
     }
 
     let doc = build_json_body(&[
-        // So each `date` reads as an age without the model guessing today.
+        // Today's date, so the model can turn each `date` into an age.
         ("retrieved", Some(super::util::iso8601_now()[..10].into())),
         (
             "results",
@@ -396,31 +413,33 @@ pub(super) fn render(r: &Resp) -> Found {
     Found::Text(format!("<search_results>\n{doc}\n</search_results>"), urls)
 }
 
-/// Retrieved text is attacker-controlled, and a closing tag in it would forge trusted framing. Any
-/// `<` whose tag name reads `search_results`, in any spelling, becomes `&lt;`. Newlines are kept:
-/// inside a JSON string they cannot be structure.
+/// Retrieved text comes from web pages anyone can write, and a closing tag in it would end the
+/// `<search_results>` block early. Every `<` whose tag name starts with `search_results`, in any
+/// case and after any filler, becomes `&lt;`. Matching by prefix means truncation cannot shorten a
+/// longer name into the tag. Newlines stay, because inside a JSON string they are escaped.
 fn neutralise(s: &str) -> String {
+    const TAG_NAME: &str = "search_results";
     let flat = sanitize(s);
+    if !flat.contains('<') {
+        return flat;
+    }
     let mut out = String::with_capacity(flat.len());
     let mut rest = flat.as_str();
     while let Some(i) = rest.find('<') {
         out.push_str(&rest[..i]);
         let tail = &rest[i + 1..];
-        // Only an ASCII name can match, so everything else is filler a model may read past —
-        // invisible padding, lookalike slashes — as are whitespace and `\` (`<\/` is the JSON
-        // spelling of this tag).
-        let name: String = tail
+        // Only an ASCII name can match, so non-ASCII characters are skipped as filler a model may
+        // read past (invisible padding, lookalike slashes). Leading `/`, `\` and whitespace are
+        // skipped too: `<\/` is a JSON spelling of `</`.
+        let tagged = tail
             .chars()
             .filter(char::is_ascii)
             .skip_while(|c| matches!(c, '/' | '\\') || c.is_whitespace())
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        // Visible, so no normalisation a model applies can undo it.
-        out.push_str(if name.eq_ignore_ascii_case("search_results") {
-            "&lt;"
-        } else {
-            "<"
-        });
+            .map(|c| c.to_ascii_lowercase())
+            .take(TAG_NAME.len())
+            .eq(TAG_NAME.chars());
+        // The replacement is visible, because a model may read past an invisible one.
+        out.push_str(if tagged { "&lt;" } else { "<" });
         rest = tail;
     }
     out.push_str(rest);

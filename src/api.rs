@@ -3,21 +3,26 @@ use std::time::Duration;
 
 const USER_AGENT: &str = concat!("bx/", env!("CARGO_PKG_VERSION"));
 
-/// Cap on one SSE line: a peer can withhold the newline forever. Checked between fills, so the
-/// real ceiling is this plus one `BufReader` fill.
+/// Cap on one SSE line: a peer can withhold the newline forever, so the line buffer needs a
+/// bound of its own. Checked between fills, so the real ceiling is this plus one `BufReader`
+/// fill — enough for the memory bound, which is the point.
 const MAX_SSE_LINE_SIZE: usize = 1024 * 1024; // 1 MB
 
-/// Reads one line, minus its `\n` or `\r\n`, capped at [`MAX_SSE_LINE_SIZE`]. Returns `false` at
-/// EOF, discarding an unterminated final line with a warning.
+/// Reads a single line with a size cap. Returns `false` at EOF, discarding (and warning about)
+/// a final line that never reached its terminator.
 ///
-/// Works on bytes because `fill_buf()` can split a multi-byte UTF-8 sequence.
+/// Uses raw bytes (`Vec<u8>`) because `fill_buf()` can split multi-byte
+/// UTF-8 sequences at its 8 KB buffer boundary, which would cause
+/// spurious `from_utf8` errors if we validated per chunk.
 fn read_line_bounded<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<bool> {
     buf.clear();
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
-            // SSE never dispatches an unterminated line; emitting it would put half a JSON
-            // document on stdout.
+            // EOF mid-line: SSE never dispatches an unterminated line, and emitting one puts
+            // half a JSON document on a stream that promises one per line. Say so rather than
+            // lose it quietly — under Content-Length or chunked framing a clean EOF means the
+            // body was complete, so this really is a record the server failed to terminate.
             if !buf.is_empty() {
                 eprintln!(
                     "warning: discarded {} bytes of an unterminated final line",
@@ -30,11 +35,13 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Resul
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
             buf.extend_from_slice(&available[..pos]);
             reader.consume(pos + 1);
+            // Strip trailing \r for \r\n sequences
             if buf.last() == Some(&b'\r') {
                 buf.pop();
             }
             return Ok(true);
         }
+        // No newline yet — append whole buffer
         let len = available.len();
         buf.extend_from_slice(available);
         reader.consume(len);
@@ -57,10 +64,10 @@ pub(crate) fn agent(timeout_secs: u64) -> ureq::Agent {
     )
 }
 
-/// Agent for SSE streaming: no total deadline, since research responses run for minutes.
+/// Agent for SSE streaming — research responses run for minutes, so no total deadline.
 ///
-/// `dial_secs` bounds each phase up to the response head; `read_secs` bounds silence, re-armed per
-/// read. `recv_body`, `global` and `per_call` stay unset: each is a total budget.
+/// `dial_secs` bounds each phase up to the response head; `read_secs` bounds each read, so it
+/// limits silence. `recv_body`, `global` and `per_call` stay unset: each bounds the whole response.
 fn streaming_agent(dial_secs: u64, read_secs: u64) -> ureq::Agent {
     let dial = Some(Duration::from_secs(dial_secs));
     ureq::Agent::new_with_config(
@@ -76,6 +83,51 @@ fn streaming_agent(dial_secs: u64, read_secs: u64) -> ureq::Agent {
             .user_agent(USER_AGENT)
             .build(),
     )
+}
+
+/// The proxy variables, in the order `ureq::Proxy::try_from_env` reads them.
+const PROXY_VARS: [&str; 6] = [
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+];
+
+/// The proxy variable ureq would use, when it names a SOCKS proxy. ureq takes the first variable
+/// that parses, whatever its scheme. This build cannot dial a SOCKS proxy: ureq connects directly
+/// past `socks4://` and `socks5://`, and fails every request on `socks4a://` and `socks5h://`.
+pub(crate) fn socks_proxy_var(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    use ureq::ProxyProtocol::{Http, Https};
+    PROXY_VARS
+        .into_iter()
+        .find_map(|name| Some((name, ureq::Proxy::new(&var(name)?).ok()?)))
+        .filter(|(_, p)| !matches!(p.protocol(), Http | Https))
+        .map(|(name, _)| name)
+}
+
+/// The refusal for [`socks_proxy_var`]. It leaves out the value, which can hold a password.
+pub(crate) fn socks_refusal(var: &str) -> String {
+    format!("{var} names a SOCKS proxy, and SOCKS proxies are not supported; unset {var}")
+}
+
+/// `BX_LOOPBACK_PROXY`, which `main` sets after checking that it is on loopback.
+pub(crate) static LOOPBACK_PROXY: std::sync::OnceLock<ureq::Proxy> = std::sync::OnceLock::new();
+
+/// [`LOOPBACK_PROXY`] as a URL.
+pub(crate) fn loopback_proxy() -> Option<String> {
+    LOOPBACK_PROXY.get().map(|p| p.uri().to_string())
+}
+
+/// A cleartext base URL is always loopback. It is dialed directly or through [`LOOPBACK_PROXY`],
+/// because a proxy from the environment would receive the key.
+fn direct<B>(req: ureq::RequestBuilder<B>, url: &str) -> ureq::RequestBuilder<B> {
+    if url.starts_with("http://") {
+        req.config().proxy(LOOPBACK_PROXY.get().cloned()).build()
+    } else {
+        req
+    }
 }
 
 /// Maps an HTTP status code to a process exit code.
@@ -97,7 +149,8 @@ pub(crate) fn exit_code_for_status(status: u16) -> i32 {
 /// Formats an API error response for stderr output.
 /// Returns the formatted message and the appropriate exit code.
 fn format_error(status: u16, body: &str) -> (String, i32) {
-    // Only a real error envelope is formatted: other JSON (a proxy's 4xx) would render as
+    // Only an actual error envelope goes through the envelope formatter: any other JSON — a
+    // redirect body, a 4xx from a proxy that does not speak Brave — would come out as
     // "unknown ({status})", which says less than the status alone.
     let mut msg = match crate::query::parse_json(body) {
         Ok(v) if v["error"].is_object() => {
@@ -165,7 +218,7 @@ fn write_error_and_exit(status: u16, body: &str) -> ! {
 
 fn read_body_or_exit(resp: ureq::http::Response<ureq::Body>) -> (u16, String) {
     let status = resp.status().as_u16();
-    // +1: ureq's LimitReader rejects a body exactly at the limit.
+    // +1 works around ureq LimitReader rejecting bodies exactly at the limit
     let body = match resp
         .into_body()
         .into_with_config()
@@ -174,8 +227,9 @@ fn read_body_or_exit(resp: ureq::http::Response<ureq::Body>) -> (u16, String) {
     {
         Ok(body) => body,
         Err(e) => {
-            // An unreadable body (oversized, or not UTF-8) must not cost the status its exit
-            // code: a 401 reported as a network error sends an agent into backoff.
+            // An unreadable body (oversized, or not UTF-8 — ureq decodes lossily only for
+            // `text/*`) must not cost the status its exit code: a 401 reported as a network
+            // error sends an agent into backoff instead of fixing its key.
             eprintln!("error: failed to read response body: {e}");
             std::process::exit(match status {
                 200..=299 => 5,
@@ -186,9 +240,10 @@ fn read_body_or_exit(resp: ureq::http::Response<ureq::Body>) -> (u16, String) {
     (status, body)
 }
 
-/// True if `bytes` is exactly one JSON document: stdout promises one per line, so `{oops` or a
-/// proxy's HTML page inside a 200 must not pass. `from_slice` also rejects trailing content and
-/// invalid UTF-8.
+/// True if `bytes` is exactly one JSON document. stdout promises one per line, and a first-byte
+/// sniff still lets `{oops` — or a proxy's HTML error page inside a 200 — reach an agent's
+/// parser. `IgnoredAny` validates without building a `Value`; `from_slice` rejects trailing
+/// content, and rejects invalid UTF-8 for free.
 fn is_json(bytes: &[u8]) -> bool {
     serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_ok()
 }
@@ -196,7 +251,7 @@ fn is_json(bytes: &[u8]) -> bool {
 fn handle_response(resp: ureq::http::Response<ureq::Body>) {
     let (status, body) = read_body_or_exit(resp);
 
-    // Redirects are not followed, so a 3xx body is never an answer.
+    // Redirects are not followed, so a 3xx body is never an answer either.
     if !matches!(status, 200..=299) {
         write_error_and_exit(status, &body);
     }
@@ -208,16 +263,17 @@ fn handle_response(resp: ureq::http::Response<ureq::Body>) {
         std::process::exit(1);
     }
 
-    // Passed through as-is, so a pretty-printed body stays multi-line. A closed reader is a
-    // clean stop, hence `let _`.
+    // A pretty-printed body still spans several lines — compacting it would mean re-serialising,
+    // which this pass-through does not do. A closed reader is a clean stop, hence `let _`.
     let _ = write_record(&mut io::stdout().lock(), trimmed.as_bytes());
 }
 
-/// Writes one record and a newline, flushed. Returns `false` if the reader is gone (a clean
-/// stop); any other failure exits 1, since output lost under exit 0 misleads an agent.
+/// Writes one record and a newline, flushed. Returns `false` if the reader is gone — a clean
+/// stop; any other failure is fatal, because output silently lost under exit 0 is the worst
+/// thing this CLI can hand an agent.
 ///
-/// The `flush` is a no-op for today's `StdoutLock`, but std documents line buffering only for a
-/// terminal (rust-lang/rust#60673).
+/// The `flush` is a no-op for today's `StdoutLock` (unconditionally a `LineWriter`), but std
+/// documents that only for a terminal (rust-lang/rust#60673).
 fn write_record(out: &mut impl Write, record: &[u8]) -> bool {
     let written = out
         .write_all(record)
@@ -247,9 +303,7 @@ pub fn get_with_headers(
     timeout: u64,
 ) {
     let url = format!("{base_url}{path}");
-    let mut req = agent(timeout)
-        .get(&url)
-        .header("X-Subscription-Token", api_key);
+    let mut req = direct(agent(timeout).get(&url), &url).header("X-Subscription-Token", api_key);
     for &(k, v) in headers {
         req = req.header(k, v);
     }
@@ -273,8 +327,7 @@ pub fn post_json(
     timeout: u64,
 ) {
     let url = format!("{base_url}{path}");
-    let mut req = agent(timeout)
-        .post(&url)
+    let mut req = direct(agent(timeout).post(&url), &url)
         .header("X-Subscription-Token", api_key)
         .header("Content-Type", "application/json");
     for &(k, v) in headers {
@@ -292,12 +345,13 @@ pub fn post_json(
     }
 }
 
-/// Payload of an SSE `data:` line; `None` for other lines and for empty payloads, which dispatch
-/// no event (WHATWG 9.2.6).
+/// Payload of an SSE `data:` line; `None` for anything else and for the empty payloads that
+/// dispatch no event (WHATWG 9.2.6).
 ///
-/// Two deviations from the spec, safe because payloads are JSON: it trims all ASCII whitespace,
-/// catching `data: [DONE] ` and blank heartbeats; and it strips a BOM from any line, since a
-/// stream-leading one would hide the first record.
+/// Two deliberate deviations from the spec, both safe only because payloads are JSON: it trims
+/// ASCII whitespace where the spec removes exactly one U+0020, which is what catches a padded
+/// `data: [DONE] ` and whitespace-only heartbeats; and it strips a BOM from any line, not once
+/// per stream, because a stream-leading BOM would otherwise hide the first record entirely.
 fn sse_data(line: &[u8]) -> Option<&[u8]> {
     let line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
     let data = line.strip_prefix(b"data:")?.trim_ascii();
@@ -318,8 +372,7 @@ pub fn post_json_stream(
     read_timeout: u64,
 ) {
     let url = format!("{base_url}{path}");
-    let req = streaming_agent(dial_timeout, read_timeout)
-        .post(&url)
+    let req = direct(streaming_agent(dial_timeout, read_timeout).post(&url), &url)
         .header("X-Subscription-Token", api_key)
         .header("Content-Type", "application/json");
 
@@ -328,8 +381,8 @@ pub fn post_json_stream(
     match req.send(payload.as_bytes()) {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            // Redirects are not followed, so a 3xx body is never an answer, even one carrying
-            // `data:` lines.
+            // Redirects are not followed, so a 3xx body is not an answer however much it looks
+            // like one — and a 3xx carrying `data:` lines used to stream them out under exit 0.
             if !matches!(status, 200..=299) {
                 let (_, body) = read_body_or_exit(resp);
                 write_error_and_exit(status, &body);
@@ -371,16 +424,17 @@ pub fn post_json_stream(
                     write_body_stderr(&String::from_utf8_lossy(data));
                     std::process::exit(1);
                 }
-                // Reader closed (`bx answers … | head`): stop rather than drain minutes of
-                // stream and quota. Returning also skips the no-records check below.
+                // A closed reader (`bx answers … | head`): draining the rest burns minutes
+                // and quota. Returning also skips the check below, which would be a lie.
                 if !write_record(&mut out, data) {
                     return;
                 }
                 emitted = true;
             }
 
-            // Exit 0 with empty stdout would look like an empty answer. The status separates a
-            // 204 from a 200 that ignored `stream`.
+            // Exit 0 with empty stdout is indistinguishable from an answer that had nothing
+            // to say; the status separates a redirect or a 204 from a 200 that ignored
+            // `stream`.
             if !emitted {
                 eprintln!(
                     "error: HTTP {status} carried no SSE records\n\
@@ -402,19 +456,19 @@ pub fn post_json_stream(
 
 // ── Non-exiting core (used by `council`) ─────────────────────────────
 //
-// The same transport returning errors as values: `process::exit` in a fan-out would let one
-// member's 401 discard the others' replies.
+// The same HTTP calls with errors returned as values. `process::exit` on one member's 401 would
+// discard the other members' replies.
 
-/// A fully read response. Only `Retry-After` is kept: it is the one header any caller acts on.
-pub struct Resp {
+/// A response read whole. Only `Retry-After` is kept, the one header a caller uses.
+pub(crate) struct Resp {
     pub status: u16,
     pub body: Vec<u8>,
     retry_after: Option<String>,
-    /// The body exceeded the caller's limit, so `body` is empty for a reason the operator can
-    /// act on.
-    oversized: bool,
-    /// The read faulted; `body` keeps what arrived, since the status line means it is paid for.
-    truncated: bool,
+    /// The body exceeded the caller's limit and was discarded, so `body` is empty.
+    pub oversized: bool,
+    /// The read failed. `body` keeps what arrived, because the generation may be billed. `body` can
+    /// be complete, when the deadline passed during the final read.
+    pub truncated: bool,
 }
 
 impl Resp {
@@ -433,32 +487,9 @@ impl Resp {
         }
     }
 
-    /// A response whose body was refused for its size, for tests.
-    #[cfg(test)]
-    pub fn too_large(status: u16) -> Self {
-        Resp {
-            status,
-            body: Vec::new(),
-            retry_after: None,
-            oversized: true,
-            truncated: false,
-        }
-    }
-
-    /// Whether the body was refused for its size rather than lost to a fault.
-    pub fn oversized(&self) -> bool {
-        self.oversized
-    }
-
-    /// Whether the read faulted, so `body` may be a prefix — or complete, if the deadline fired
-    /// on the final read.
-    pub fn truncated(&self) -> bool {
-        self.truncated
-    }
-
-    /// `Retry-After` as delta-seconds or IMF-fixdate. Any other form, zero, or a past date is
-    /// `None`, which the caller reads as "use the computed backoff": clock skew must not turn a
-    /// rate limit into a busy retry.
+    /// `Retry-After`, as delta-seconds or as an IMF-fixdate. Any other form, zero, or a date that
+    /// is not in the future is `None`, and the caller then uses its own backoff, so clock skew
+    /// cannot turn a rate limit into an immediate retry.
     pub fn retry_after(&self) -> Option<Duration> {
         let v = self.retry_after.as_deref()?.trim();
         if let Some(secs) = crate::council::util::unsigned::<u64>(v) {
@@ -471,9 +502,9 @@ impl Resp {
     }
 }
 
-/// Reads a response whole. **A failed body read is not an error here**: the status line arrived,
-/// so the generation is paid for, and an `Err` would let `is_retryable` re-send it. An empty body
-/// inherits the status's classification instead (`Fatal` on a 200, retryable on a 5xx).
+/// Reads a response whole. A failed body read is not an `Err`: the status line arrived, so the
+/// generation may be billed and its status must reach the caller, which classifies a body it cannot
+/// read by that status.
 fn read_resp(resp: ureq::http::Response<ureq::Body>, limit: u64) -> Resp {
     let status = resp.status().as_u16();
     let retry_after = resp
@@ -481,24 +512,22 @@ fn read_resp(resp: ureq::http::Response<ureq::Body>, limit: u64) -> Resp {
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    // +1: see `read_body_or_exit`.
     let mut body = resp.into_body();
     let mut buf = Vec::new();
     let failed = body
         .with_config()
+        // One more byte, as in `read_body_or_exit`.
         .limit(limit.saturating_add(1))
         .reader()
         .read_to_end(&mut buf)
         .err();
-    // Refused for size is actionable (lower `--max-tokens`); "unreadable" is not. ureq wraps its
-    // own error in the `io::Error`.
+    // An oversized body is told apart, because the user can act on it by lowering `--max-tokens`.
+    // ureq wraps its own error in the `io::Error`.
     let oversized = failed.as_ref().is_some_and(|e| {
         e.get_ref()
             .and_then(|i| i.downcast_ref::<ureq::Error>())
             .is_some_and(|e| matches!(e, ureq::Error::BodyExceedsLimit(_)))
     });
-    // Only an oversized body is cleared. A faulted read keeps what arrived: the deadline can
-    // fire on `read_to_end`'s final call after a complete body.
     if oversized {
         buf.clear();
     }
@@ -511,14 +540,13 @@ fn read_resp(resp: ureq::http::Response<ureq::Body>, limit: u64) -> Resp {
     }
 }
 
-/// True when a transport failure proves the request never reached the provider, so a retry
-/// cannot pay twice for one generation.
+/// Whether the request failed while dialing, so that a retry cannot be billed twice for one
+/// generation.
 ///
-/// ureq reports both a failed dial and a connection dropped after generation as `Io`, so only
-/// kinds that arise solely while dialling are retried, not EOF, reset or broken pipe. Neither
-/// TLS variant is retried: `Tls(&str)` is a config fault that repeats, and `Rustls(_)` can be
-/// raised reading the response head, after the answer exists.
-pub fn is_retryable(e: &ureq::Error) -> bool {
+/// ureq reports a failed dial and a connection dropped after generation both as `Io`. The kinds
+/// retried are ones a failed dial returns. `NetworkDown` is left out, because Windows documents it
+/// for `recv` on a connected socket, and so are TLS errors, because a configuration fault repeats.
+pub(crate) fn is_retryable(e: &ureq::Error) -> bool {
     match e {
         ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => true,
         ureq::Error::Io(e) => matches!(
@@ -526,41 +554,28 @@ pub fn is_retryable(e: &ureq::Error) -> bool {
             io::ErrorKind::ConnectionRefused
                 | io::ErrorKind::HostUnreachable
                 | io::ErrorKind::NetworkUnreachable
-                | io::ErrorKind::NetworkDown
                 | io::ErrorKind::AddrNotAvailable
-                // A missing connector target (unix socket, proxy); raised only while dialling.
-                | io::ErrorKind::NotFound
         ),
         _ => false,
     }
 }
 
-/// A `get_raw` call's whole budget, a dripping body included, whatever the agent sets.
-const GET_DEADLINE: Duration = Duration::from_secs(15);
-
-pub fn get_raw(
+pub(crate) fn get_raw(
     agent: &ureq::Agent,
     url: &str,
     headers: &[(&str, String)],
     limit: u64,
 ) -> Result<Resp, ureq::Error> {
-    let mut req = agent
-        .get(url)
-        .config()
-        .timeout_global(Some(GET_DEADLINE))
-        .build();
+    let mut req = direct(agent.get(url), url);
     for (k, v) in headers {
         req = req.header(*k, v);
     }
     Ok(read_resp(req.call()?, limit))
 }
 
-/// POSTs `body` with `recv` as the deadline for the **whole call**, typically a member's
-/// remaining budget.
-///
-/// `timeout_global` bounds the call as a whole, a dripping body included; the agent leaves it
-/// `None` so each call sets its own.
-pub fn post_raw(
+/// POSTs `body`. `recv` bounds the whole call, a slowly arriving body included, and replaces the
+/// agent's `timeout_global`.
+pub(crate) fn post_raw(
     agent: &ureq::Agent,
     url: &str,
     headers: &[(&str, String)],
@@ -568,8 +583,7 @@ pub fn post_raw(
     limit: u64,
     recv: Duration,
 ) -> Result<Resp, ureq::Error> {
-    let mut req = agent
-        .post(url)
+    let mut req = direct(agent.post(url), url)
         .config()
         .timeout_global(Some(recv))
         .build()

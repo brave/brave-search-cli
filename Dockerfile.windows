@@ -13,7 +13,7 @@ RUN rustup target add "$TARGET"
 WORKDIR /src
 COPY . .
 
-RUN cargo build --release --target "$TARGET"
+RUN cargo build --release --locked --target "$TARGET"
 
 FROM scratch
 ARG TARGET

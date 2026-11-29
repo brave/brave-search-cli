@@ -31,7 +31,7 @@ fn an_out_path_that_sanitize_would_alter_is_refused() {
 }
 
 /// Artifact names are fixed, so a run would replace a docs site's `index.md`. Empty or new is
-/// fine, and a held lock is `plan`'s to judge.
+/// fine. A lock is refused like an artifact, and named after any artifact beside it.
 #[test]
 fn out_into_a_directory_holding_a_run_artifact_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
@@ -45,9 +45,11 @@ fn out_into_a_directory_holding_a_run_artifact_is_refused() {
         assert!(e.contains(name), "{e}");
         std::fs::remove_file(dir.join(name)).unwrap();
     }
+    let lock = super::super::run::LOCK;
+    std::fs::write(dir.join(lock), "").unwrap();
+    assert!(check_out(&dir).unwrap_err().contains(lock));
     std::fs::write(dir.join("index.md"), "mine").unwrap();
-    std::fs::write(dir.join(super::super::run::LOCK), "").unwrap();
-    assert!(check_out(&dir).is_ok());
+    assert!(check_out(&dir).unwrap_err().contains("index.md"));
 }
 
 #[test]
@@ -127,8 +129,10 @@ fn every_routing_variant_is_dropped_and_the_catalog_variant_kept() {
         ("a/b:free", "a/b:free"),
         ("a/b", "a/b"),
     ] {
-        assert_eq!(listed_id(asked), listed, "{asked}");
+        assert_eq!(listed_id(&wire::OPENROUTER, asked), listed, "{asked}");
     }
+    // A direct provider is sent the suffix, so its list is asked for the id with it.
+    assert_eq!(listed_id(&wire::OPENAI, "a/b:nitro"), "b:nitro");
 }
 
 /// Each wire judges the effort it will send (`minimal` goes out as `low`), not the typed word.
@@ -317,6 +321,39 @@ fn an_out_leaf_that_is_a_symlink_is_refused_rather_than_written_through() {
     assert!(check_out(&real.join("fresh")).is_ok());
 }
 
+/// A vendor with no model reached a direct provider as `"model": ""`, and a second prefix as the
+/// model `openrouter:x/y`. Both are refused; one prefix and upper case, which the message names,
+/// are taken.
+#[test]
+fn a_slug_with_no_model_or_two_prefixes_is_refused() {
+    let c = cfg::Council::default();
+    let of = |m: &str| panel_slugs(&c, &[m.to_string(), "b/two".to_string()], &[]);
+    for bad in [
+        "anthropic/",
+        "direct:anthropic/",
+        "a/b/",
+        "direct:openrouter:x/y",
+        "openrouter:direct:x/y",
+        "direct:direct:x/y",
+    ] {
+        let e = of(bad).unwrap_err();
+        assert!(e.contains("invalid model id"), "{bad}: {e}");
+    }
+    assert!(of("direct:X/Y-1").is_ok());
+    assert!(of("a b").unwrap_err().contains("A-Z"));
+}
+
+/// `-0.0` is a price `load` accepts; a panel with no priced member must not print `$-0.00`.
+#[test]
+fn a_negative_zero_brave_price_bounds_as_zero() {
+    let c = cfg::Council {
+        brave_price_per_call_usd: Some(-0.0),
+        ..cfg::Council::default()
+    };
+    let (worst, unpriced) = worst_case(&c, &[], &task::Task::default(), "");
+    assert_eq!((format!("{worst:.2}"), unpriced), ("0.00".to_string(), 0));
+}
+
 /// The dry run blessed this and the real run then failed creating the directory.
 #[test]
 fn out_under_a_regular_file_is_refused_by_the_dry_run() {
@@ -325,4 +362,113 @@ fn out_under_a_regular_file_is_refused_by_the_dry_run() {
     std::fs::write(&file, "mine").unwrap();
     let e = check_out(&file.join("run")).unwrap_err();
     assert!(e.contains("is not a directory"), "{e}");
+}
+
+/// How many routes a list of resolved model ids gets, or the refusal.
+fn routed(list: &[&str], via: Option<&'static wire::Wire>) -> Result<usize, String> {
+    let slugs: Vec<String> = list.iter().map(|s| (*s).to_string()).collect();
+    routes(&cfg::Council::default(), &slugs, via).map(|r| r.len())
+}
+
+/// On OpenRouter a routing suffix names the same model, so `x/y` beside `x/y:nitro` is one model
+/// named twice. `:free` is a listed variant and a second model. A direct provider is sent the id
+/// as written, so there the two ids differ.
+#[test]
+fn a_routing_suffix_does_not_make_a_second_model_on_openrouter() {
+    let e = routed(&["z-ai/glm-5.3", "z-ai/glm-5.3:nitro"], None).unwrap_err();
+    assert!(
+        e.contains("`z-ai/glm-5.3` and `z-ai/glm-5.3:nitro` are one model (`z-ai/glm-5.3` on"),
+        "{e}"
+    );
+    assert_eq!(routed(&["a/one:nitro", "b/two:exacto"], None), Ok(2));
+    assert_eq!(routed(&["a/one:free", "a/one"], None), Ok(2));
+    assert_eq!(
+        routed(&["a/one", "a/one:nitro"], Some(&wire::OPENAI)),
+        Ok(2)
+    );
+}
+
+/// `direct:` on a vendor with no direct provider is refused. `--via` decides first, and an empty
+/// `direct` list in `council.json` does not turn the prefix off.
+#[test]
+fn direct_on_a_vendor_with_no_direct_provider_is_refused() {
+    let e = routed(&["a/one", "direct:z-ai/glm-5.3"], None).unwrap_err();
+    assert!(
+        e.contains("`direct:z-ai/glm-5.3`") && e.contains("anthropic/ and openai/"),
+        "{e}"
+    );
+    assert_eq!(
+        routed(&["direct:z-ai/glm-5.3"], Some(&wire::OPENROUTER)),
+        Ok(1)
+    );
+    let c = cfg::Council {
+        direct: Some(Vec::new()),
+        ..cfg::Council::default()
+    };
+    let slugs = [
+        "direct:openai/gpt-x".to_string(),
+        "direct:anthropic/claude-x".to_string(),
+    ];
+    let names: Vec<&str> = routes(&c, &slugs, None)
+        .unwrap()
+        .iter()
+        .map(|r| r.0.name)
+        .collect();
+    assert_eq!(names, ["openai", "anthropic"]);
+}
+
+/// `prune` removes a whole run directory of the state root, so `--out` below one is refused,
+/// through a link too. The run directory itself and the root's other directories are accepted.
+#[test]
+fn out_below_a_run_directory_of_the_state_root_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("council");
+    let run = root.join("20260101-120000-abcdef");
+    std::fs::create_dir_all(&run).unwrap();
+    let _root = state_dir_for_test(&root);
+    for nested in ["again", "a/b"] {
+        let e = check_out(&run.join(nested)).unwrap_err();
+        assert!(e.contains("is inside the run"), "{nested}: {e}");
+    }
+    assert_eq!(check_out(&run).unwrap(), run);
+    assert!(check_out(&root.join("notes/again")).is_ok());
+    #[cfg(unix)]
+    {
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&run, &link).unwrap();
+        assert!(check_out(&link.join("again")).is_err(), "through a link");
+    }
+}
+
+/// Round k sends the prompt with the k-1 earlier replies and search results, so one round with
+/// an empty prompt has no input, and three rounds send three replies and results in all.
+#[test]
+fn the_input_estimate_counts_a_reply_from_the_round_after_it() {
+    let c = cfg::Council {
+        brave_price_per_call_usd: Some(0.0),
+        ..cfg::Council::default()
+    };
+    let route = Route {
+        slug: "anthropic/x".into(),
+        bare: "anthropic/x".into(),
+        wire: &wire::ANTHROPIC,
+        key: String::new(),
+        base: String::new(),
+        start_tokens: 1_000,
+        cap: 1_000,
+        // Input at $1 per million tokens, output free.
+        rate: Some([1.0, 0.0, 0.1]),
+    };
+    let bound = |max_steps| {
+        let t = task::Task {
+            max_steps,
+            ..task::Task::default()
+        };
+        worst_case(&c, std::slice::from_ref(&route), &t, "").0
+    };
+    assert_eq!(bound(1), 0.0);
+    let per_round = 1_000.0 + (super::super::search::MAX_RESULT_CHARS / 4) as f64;
+    let attempts = f64::from(super::super::member::MAX_RETRIES + 1);
+    let three = attempts * 3.0 * per_round * 1.25 / 1e6;
+    assert!((bound(3) - three).abs() < 1e-9, "{} vs {three}", bound(3));
 }

@@ -50,15 +50,15 @@ fn parse_json_ignores_the_raw_value_token_at_every_depth() {
 /// A string that quotes the token is data: any reply discussing `query.rs` contains one.
 #[test]
 fn parse_json_accepts_a_string_that_merely_quotes_the_token() {
-    let v = parse_json(&format!(r#"{{"text":"see `{TOKEN}` in query.rs"}}"#)).unwrap();
+    let v = parse_json(format!(r#"{{"text":"see `{TOKEN}` in query.rs"}}"#)).unwrap();
     assert_eq!(v["text"], format!("see `{TOKEN}` in query.rs").as_str());
 }
 
 /// The byte path is the one every provider response takes, so it gets its own pin.
 #[test]
-fn parse_json_slice_ignores_the_token_too() {
+fn parse_json_ignores_the_token_in_bytes_too() {
     let nested = format!(r#"{{"a":{{"{TOKEN}":"{{\"x\":1}}"}}}}"#);
-    let v = parse_json_slice(nested.as_bytes()).expect("must parse");
+    let v = parse_json(nested.as_bytes()).expect("must parse");
     assert!(v["a"].get(TOKEN).is_some(), "the key was consumed");
     assert!(v["a"].get("x").is_none(), "the document was rewritten");
 }
@@ -83,6 +83,8 @@ fn parse_json_matches_from_str_everywhere_else() {
         r#"{"a":"\ud800"}"#,
         r#"{"a":1,"a":2}"#,
         "[1,2",
+        // Escapes in a key and a value: serde_json hands these over as a copied `&str`.
+        r#"{"k\n":["v\t\u00e9","plain"]}"#,
     ] {
         match (
             serde_json::from_str::<serde_json::Value>(input),

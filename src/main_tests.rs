@@ -160,14 +160,52 @@ fn the_top_level_help_discloses_what_council_sends_to_model_providers() {
     }
 }
 
-/// An exit 3 or 8 with no run directory is the pre-flight, not a missed quorum.
+/// `-h` and `--help` of an older command: the global flags keep their full text and their place
+/// before the command's own flags, and nothing mentions council.
 #[test]
-fn council_help_says_exit_3_and_8_can_come_from_the_free_pre_flight() {
+fn an_older_command_shows_the_global_flags_as_before_council() {
+    let mut cmd = Cli::command();
+    cmd.build();
+    let web = cmd.find_subcommand_mut("web").unwrap();
+    for help in [web.render_help(), web.render_long_help()] {
+        let help = help.to_string();
+        for text in [
+            "Path to config file\n",
+            "command-line flags are visible in process listings",
+            "Base URL for the API [default:",
+            "Request timeout in seconds [default: 30; 300 with --enable-research; max: 86400]",
+            "true/false → JSON natives",
+            "For internal/beta Brave endpoints",
+        ] {
+            assert!(help.contains(text), "{text}: {help}");
+        }
+        assert!(help.find("--config") < help.find("--country"), "{help}");
+        assert!(!help.to_lowercase().contains("council"), "{help}");
+    }
+}
+
+/// Council's flags follow the six global ones; interleaved, `--task` sits before `--api-key`.
+#[test]
+fn council_help_lists_the_global_flags_before_its_own() {
+    let mut cmd = Cli::command();
+    cmd.build();
+    let council = cmd.find_subcommand_mut("council").unwrap();
+    let help = council.render_help().to_string();
+    let options = help.split("Options:").nth(1).unwrap();
+    assert!(
+        options.find("--endpoint") < options.find("--task"),
+        "{options}"
+    );
+}
+
+/// A run that exits 3 or 8 and names no run directory was refused by the checks before it.
+#[test]
+fn council_help_says_exit_3_and_8_can_come_from_the_free_checks_before_a_run() {
     let mut cmd = Cli::command();
     let help = cmd.find_subcommand_mut("council").unwrap().render_help();
     let help = help.to_string();
     let exit = help.split("EXIT").nth(1).unwrap();
-    assert!(exit.contains("pre-flight"), "{exit}");
+    assert!(exit.contains("checks before a run"), "{exit}");
 }
 
 // ── resolve_stream ───────────────────────────────────────────────
@@ -1020,4 +1058,56 @@ fn both_argv_readers_skip_a_value_and_stop_at_the_escape() {
     assert_eq!(fmt("bx council --format text q"), "text");
     assert_eq!(fmt("bx council --format=text q"), "text");
     assert_eq!(fmt("bx council q"), "json");
+}
+
+/// The two readers against clap itself, over 288 command lines: every global flag in both
+/// spellings, before and after `council`, with values that spell a sub-command or a format.
+/// Each line parses for council; with an unknown flag appended it must be refused as council's,
+/// in the format the valid part asked for.
+#[test]
+fn both_argv_readers_agree_with_clap_on_every_global_flag_placement() {
+    const GLOBAL: &[&str] = &[
+        "",
+        "--timeout 5",
+        "--timeout=5",
+        "--extra council",
+        "--extra=--format=text",
+        "--api-key text",
+        "--config web",
+        "--endpoint /e",
+        "--base-url json",
+        "--timeout 5 --extra a=b --extra c=d",
+        "--config=--format --api-key=K",
+        "--endpoint council --base-url text --timeout 9",
+    ];
+    const OWN: &[&str] = &[
+        "",
+        "doctor",
+        "--format text",
+        "--format=text",
+        "--format json doctor",
+        "--dry-run -m text",
+        "status --format=text --out json",
+        "--tools none --format text --min-quorum 2",
+        "-m json --format=json",
+        "--format text --progress=false",
+        "--out=--format --format json",
+        "context --format text",
+    ];
+    for (global, own) in GLOBAL.iter().flat_map(|g| OWN.iter().map(move |o| (g, o))) {
+        for line in [
+            format!("bx {global} council {own}"),
+            format!("bx council {own} {global}"),
+        ] {
+            let mut argv = inject_default_subcommand_impl(args(&line));
+            let format = match Cli::try_parse_from(&argv).map(|c| c.command) {
+                Ok(Command::Council(a)) => a.format,
+                _ => panic!("the table is stale, this is no council command: {line}"),
+            };
+            argv.push("--bogus".into());
+            assert!(Cli::try_parse_from(&argv).is_err(), "{line}");
+            assert_eq!(subcommand_in(&argv), Some("council"), "{line}");
+            assert_eq!(format_in(&argv), format, "{line}");
+        }
+    }
 }

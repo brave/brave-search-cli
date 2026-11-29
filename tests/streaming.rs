@@ -406,6 +406,19 @@ fn a_timeout_mid_line_emits_nothing_partial() {
     assert!(elapsed < PATIENCE, "took {elapsed:?}");
 }
 
+/// The blocking path's `--timeout` bounds the whole call: a body that keeps arriving, with no
+/// read ever silent, is cut off at it.
+#[test]
+fn a_dribbled_blocking_body_cannot_outlive_the_timeout() {
+    let port = serve_sse(100, Duration::from_millis(200), false);
+    let (out, elapsed) = run_bx(port, &["--no-stream", "--timeout", "2"]);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(5), "{stderr}");
+    assert!(out.stdout.is_empty(), "leaked {:?}", out.stdout);
+    assert!(elapsed < PATIENCE, "took {elapsed:?}");
+}
+
 #[test]
 fn a_connection_that_cannot_be_made_is_a_network_error() {
     // Nothing is listening: the generic transport-error arm, which no other test reaches. Port 1,
@@ -416,6 +429,55 @@ fn a_connection_that_cannot_be_made_is_a_network_error() {
     assert_eq!(out.status.code(), Some(5), "{stderr}");
     assert!(out.stdout.is_empty());
     assert!(elapsed < PATIENCE, "took {elapsed:?}");
+}
+
+/// Covers the GET, POST and streaming POST builders: with a proxy in the environment, each
+/// still dials a loopback base URL itself.
+#[test]
+fn a_loopback_base_url_is_dialled_directly_whatever_proxy_the_environment_names() {
+    for (argv, head, body) in [
+        (["images", "q"], JSON, "{}"),
+        (["web", "q"], JSON, "{}"),
+        (["answers", "q"], SSE, "data: {}\n\ndata: [DONE]\n\n"),
+    ] {
+        let port = serve_raw(head, body);
+        let (proxy, seen) = common::recording_proxy();
+        let (mut cmd, _cfg, _home) = bx_argv(port, &argv);
+        let out = cmd
+            .args(["--timeout", "5"])
+            .env_remove("NO_PROXY")
+            .env("HTTPS_PROXY", proxy)
+            .bounded_output();
+
+        let seen = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+        assert!(seen.is_empty(), "{argv:?}: the proxy was sent:\n{seen}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "{}\n", "{argv:?}");
+    }
+}
+
+/// The sandbox setup: nothing listens on the base URL here, and `BX_LOOPBACK_PROXY` names the way
+/// to the host that does. A proxy the environment names for everything else still sees nothing.
+#[test]
+fn a_named_loopback_proxy_carries_a_loopback_base_url() {
+    let port = serve_raw(JSON, "{}");
+    let (proxy, asked) = common::tunnel_proxy(port);
+    let (ambient, seen) = common::recording_proxy();
+    let (mut cmd, _cfg, _home) = bx_argv(1, &["web", "q"]);
+    let out = cmd
+        .args(["--timeout", "5"])
+        .env_remove("NO_PROXY")
+        .env("ALL_PROXY", ambient)
+        .env("BX_LOOPBACK_PROXY", proxy)
+        .bounded_output();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "{}\n", "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(*asked.lock().unwrap(), ["CONNECT 127.0.0.1:1 HTTP/1.1"]);
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "the ambient proxy was used"
+    );
 }
 
 #[test]

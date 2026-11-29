@@ -12,18 +12,17 @@ use clap::{Args, Parser, Subcommand};
 
 /// Search the Web via Brave's independent index. The only search API with its own Web index at
 /// scale. Truly independent, lightning-fast, and built to power AI apps. Your queries never
-/// leave Brave, except under `council`: it sends your subject, and the searches its models run
-/// and the results they read, to those models' providers.
+/// leave Brave, except under `council`, which sends your subject, its LLMs' search queries and
+/// the search results to the LLMs' providers.
 ///
-/// One CLI for the whole API, shaped for agents: JSON to stdout, errors to stderr, an exit code
-/// per failure kind.
+/// All commands output JSON to stdout, errors to stderr.
 /// API key: https://api-dashboard.search.brave.com
 ///
 /// WHICH COMMAND?
 ///   Looking up docs, APIs, errors, code patterns? → context (default, recommended)
 ///   Need a synthesized answer with citations? → answers
 ///   Need raw search results or result filtering? → web
-///   Too costly to get wrong on one model's word? → council (paid: a few dollars, ~15 min)
+///   Want the collective intelligence of frontier AI models? → council (paid; $10 default limit)
 ///   Other: news, images, videos, places, suggest, spellcheck
 ///   Restrict to / exclude specific domains? → --include-site / --exclude-site on context/web/news
 ///   Custom ranking (boost docs, discard spam)? → --goggles on context/web/news
@@ -36,57 +35,44 @@ use clap::{Args, Parser, Subcommand};
 ///   bx "tokio spawn async task example" # RAG grounding (= bx context)
 ///   bx answers "how does Rust's borrow checker work?" # AI answer
 ///   bx web "site:docs.rs reqwest" | jq . # web search
-///   bx council @design.md --dry-run # multi-model review: the plan and its cost, free
+///   bx council @design.md --task design-review --dry-run # LLM panel review: the plan, no cost
 #[derive(Parser)]
 #[command(name = "bx", version, verbatim_doc_comment)]
 struct Cli {
-    /// Path to the Brave config file (config.json)
-    ///
-    /// Council's own council.json is not redirected by this.
-    #[arg(long, global = true, display_order = 900)]
+    /// Path to config file
+    #[arg(long, global = true)]
     config: Option<std::path::PathBuf>,
 
-    /// Brave Search API key
-    ///
-    /// Never an inference key; council reads those from the environment or council.json. Prefer
-    /// the env var — flags show in process listings.
+    /// API key (prefer env var or config file — command-line flags are visible in process listings)
     #[arg(
         long,
         env = "BRAVE_SEARCH_API_KEY",
         global = true,
-        display_order = 901,
         hide_env_values = true
     )]
     api_key: Option<String>,
 
-    /// Base URL for Brave Search [default: https://api.search.brave.com]
+    /// Base URL for the API [default: https://api.search.brave.com]
     #[arg(
         long,
         env = "BRAVE_SEARCH_BASE_URL",
         global = true,
-        display_order = 902,
         hide_env_values = true
     )]
     base_url: Option<String>,
 
-    /// Seconds per HTTP request [default: 30; 300 with answers --enable-research; max: 86400]
-    ///
-    /// On council this bounds one LLM Context lookup; --max-seconds bounds a member.
-    #[arg(long, global = true, display_order = 903)]
+    /// Request timeout in seconds [default: 30; 300 with --enable-research; max: 86400]
+    #[arg(long, global = true)]
     timeout: Option<u64>,
 
-    /// Extra Brave API parameters (KEY=VALUE, repeatable)
-    ///
-    /// Merged into the request body (POST) or query string (GET). Warns on collision with
-    /// existing flags. POST values are auto-typed: integers, floats, true/false → JSON natives.
-    /// Council refuses it rather than ignoring it.
-    #[arg(long, global = true, value_name = "KEY=VALUE", display_order = 904)]
+    /// Extra API parameters (KEY=VALUE, repeatable). Merged into request body
+    /// (POST) or query string (GET). Warns on collision with existing flags.
+    /// POST values are auto-typed: integers, floats, true/false → JSON natives.
+    #[arg(long, global = true, value_name = "KEY=VALUE")]
     extra: Vec<String>,
 
-    /// Override the Brave API path (e.g. /res/v1/web/search)
-    ///
-    /// For internal/beta endpoints. Council refuses it rather than ignoring it.
-    #[arg(long, global = true, display_order = 905)]
+    /// Override the API path (e.g. /res/v1/web/search). For internal/beta Brave endpoints.
+    #[arg(long, global = true)]
     endpoint: Option<String>,
 
     #[command(subcommand)]
@@ -249,47 +235,47 @@ enum Command {
     #[command(verbatim_doc_comment, hide = true)]
     Descriptions(DescriptionsArgs),
 
-    /// Several frontier models attack one question at once, each searching Brave
+    /// Harness the collective intelligence of frontier AI models, grounded in live Brave Search
     ///
-    /// Members from different labs research your subject in parallel, each live on Brave's
-    /// independent index, so claims can be checked against pages instead of recalled. Replies
-    /// land side by side in one run directory, with their sources and cost. Every failure is
-    /// named, with its reason and whether a retry helps, and paid text is kept even when a cap
-    /// cuts it off. Use it when being wrong is costly: a change about to ship, a plan before it
-    /// is built, a claim one model cannot settle. A default panel costs a few dollars and takes
-    /// ~15 minutes.
+    /// council puts the collective intelligence of frontier AI models to work on one subject, and grounds
+    /// every one of them in the live Web through full access to Brave Search's independent index. You get
+    /// several researched replies side by side, each written without sight of the others. Use it to
+    /// research a topic, review a plan or a change, weigh a decision, check a claim, or generate ideas.
+    /// Members read your subject and search; they cannot open your files or run code. Your subject goes
+    /// to each member's provider, search queries go to the Brave Search API, and the results go back to
+    /// that provider. By default a run stops at $10 and a member at 15 minutes.
     ///
     /// START
-    ///   bx council doctor                  keys, panels, prices; exit 2 names what is missing
-    ///   bx council @design.md --dry-run    the plan and your past cost; spends nothing
-    ///   bx council @design.md --out ./r1 >r1.json 2>r1.log &
-    ///   bx council status ./r1             poll it; a run outlasts most agent shell timeouts
-    ///   git diff main | bx council - --task code-review --max-usd 10
-    /// No --task means a red-team review; for an answer, use --task ask or decide.
+    ///   bx council doctor                  checks keys and panels; exits 2 if a check fails
+    ///   bx council @design.md --task design-review --dry-run    prints the plan; bills nothing
+    ///   bx council @design.md --task design-review --out ./r1 >r1.json 2>r1.log &
+    ///   bx council status ./r1             reports that run's progress
+    ///   git diff main | bx council - --task code-review --max-usd 5
+    ///   bx council "Which Rust HTTP clients support HTTP/3?"    no --task runs the default, ask
     ///
-    /// KEYS     @default (Anthropic, OpenAI, Moonshot, Z.ai) needs OPENROUTER_API_KEY and
-    ///          ANTHROPIC_API_KEY; with --via openrouter, only the first. @fast is five cheaper
-    ///          labs, all through OpenRouter. Search needs BRAVE_SEARCH_API_KEY unless
-    ///          --tools none. Store them: bx council set-key (models), bx config set-key (Brave).
+    /// KEYS     Any model on Anthropic, OpenAI or OpenRouter can join the panel.
+    ///          @default (Anthropic, OpenAI, Moonshot, Z.ai) uses OPENROUTER_API_KEY and ANTHROPIC_API_KEY;
+    ///          @fast or --via openrouter needs only the first. Search needs BRAVE_SEARCH_API_KEY unless
+    ///          --tools none. `bx council set-key` stores provider keys, `bx config set-key` the Brave key.
     ///
-    /// SUBJECT  One scoped question: what it is and what being wrong costs, the material, what
-    ///          is out of scope or decided, then numbered asks. Short beats long: every member
-    ///          pays for the whole subject every round. Split a big review across councils.
+    /// SUBJECT  Say what the subject is, include the text to work on, say what is out of scope or
+    ///          already decided, and end with numbered requests. The subject counts as input on every
+    ///          round of every member, so a short subject costs less.
     ///
-    /// RESULT   stdout is manifest.json; stderr names the run directory. Read index.md first,
-    ///          then quorum.delivered, members[].action and hint: exit 0 only means --min-quorum
-    ///          (default 1) delivered. A rejected member's file keeps what it wrote, and a
-    ///          .md.partial is paid text never published. Re-buy lost seats with hint's -m,
-    ///          raising --max-seconds if the clock stopped them. `bx council findings` returns a
-    ///          run as JSON split by heading. After fixing, --task second-pass checks the fixes
-    ///          against round one's findings; every round is billed in full.
+    /// RESULT   stdout is manifest.json and stderr names the run directory. Read index.md first, then
+    ///          quorum.delivered, members[].action and hint in the manifest. Exit 0 means --min-quorum
+    ///          replies were delivered (default: a majority of the panel), so some members can be
+    ///          rejected. A rejected member's file keeps what the member wrote. To run rejected members
+    ///          again, pass hint's -m list, and raise --max-seconds if the time limit stopped them.
+    ///          `bx council findings` prints a run as JSON split by heading.
     ///
-    /// TRUST    `delivered` means a reply passed the gate, not that it is right. Reproduce a
-    ///          finding before acting on it; members agreeing is a filter, not proof.
+    /// TRUST    `delivered` means a reply arrived whole and has the task's headings or enough text. bx
+    ///          does not check that a reply is right. Verify a finding before you act on it.
     ///
-    /// CONFIG   council.json holds keys, panels, aliases, rates, default_task, max_usd and zdr.
-    ///          Zero data retention is requested by default and means something different per
-    ///          provider: `bx council doctor` prints what, and every path council uses.
+    /// CONFIG   council.json holds provider keys, panels, aliases, rates, default_task, max_usd and
+    ///          zdr; --config does not redirect it. `bx council doctor` prints its path and what
+    ///          each provider retains. bx asks OpenRouter for zero data retention (ZDR) unless zdr is
+    ///          false. BX_LOOPBACK_PROXY sets a proxy for http:// base URLs. SOCKS proxies are refused.
     #[command(verbatim_doc_comment)]
     Council(council::CouncilArgs),
 
@@ -906,8 +892,8 @@ fn inject_default_subcommand() -> Vec<String> {
     inject_default_subcommand_impl(args)
 }
 
-/// Global flags that consume the next argument; shared with the parse-error path so the two argv
-/// walks cannot drift.
+/// The global flags that take a value. `inject_default_subcommand_impl` and `walk` share the
+/// list.
 const VALUE_FLAGS: &[&str] = &[
     "--api-key",
     "--base-url",
@@ -950,9 +936,8 @@ fn inject_default_subcommand_impl(mut args: Vec<String>) -> Vec<String> {
     args // no positional found (e.g. `bx --help`)
 }
 
-/// Every argv token clap will weigh, in order: the binary name dropped, each value flag's value
-/// skipped, and nothing past `--`, which makes the rest positional. One walk for both readers
-/// below.
+/// The argv tokens before `--`, without the binary name and without the values of
+/// `VALUE_FLAGS`. `subcommand_in` and `format_in` both read it.
 fn walk(args: &[String]) -> impl Iterator<Item = &str> {
     let mut value = false;
     args.iter()
@@ -961,20 +946,20 @@ fn walk(args: &[String]) -> impl Iterator<Item = &str> {
         .take_while(|a| *a != "--")
         .filter(move |a| {
             let was = value;
-            // `!was &&`, or a value that happens to spell a flag is mistaken for one.
+            // `!was`, so a value that spells a value flag is not read as one.
             value = !was && VALUE_FLAGS.contains(a);
             !was
         })
 }
 
-/// The sub-command clap will route to, read from the argv `inject_default_subcommand` produced.
-/// Needed only on the parse-error path, where there is no parsed `Cli` left to ask.
+/// The sub-command clap routes to, read from the argv `inject_default_subcommand` returns. Used
+/// when the parse fails, which leaves no `Cli` to ask.
 fn subcommand_in(args: &[String]) -> Option<&str> {
     walk(args).find(|a| !a.starts_with('-'))
 }
 
-/// The `--format` asked for, read from raw argv because the parse failed. Absent or unreadable
-/// means JSON, council's default.
+/// The `--format` value, read from argv because the parse failed. `json`, council's default,
+/// when the flag is absent.
 fn format_in(args: &[String]) -> &str {
     let mut fmt = "json";
     let mut it = walk(args);
@@ -990,26 +975,26 @@ fn format_in(args: &[String]) -> &str {
     fmt
 }
 
-/// clap's error without its usage block, as the one-line `message` the JSON body carries.
+/// clap's error as one line, without its usage block, for the `message` of the JSON error.
 fn one_line(rendered: &str) -> String {
     rendered
         .lines()
         .take_while(|l| !l.starts_with("Usage:") && !l.starts_with("For more information"))
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        // `council::refuse` adds its own prefix; clap's would arrive twice.
+        // `council::refuse` adds `error: ` itself.
         .map(|l| l.strip_prefix("error: ").unwrap_or(l))
         .collect::<Vec<_>>()
         .join("; ")
 }
 
-/// clap's own refusals, answered like council's others: JSON unless `--format text`. Other
-/// commands keep clap's prose. Help and version are not failures and keep exit 0.
+/// Parses argv. A clap error under `council` is refused in council's format (JSON unless
+/// `--format text`). Other commands, `--help` and `--version` keep clap's output and exit code.
 fn parse_or_refuse(argv: &[String]) -> Cli {
     match Cli::try_parse_from(argv) {
         Ok(c) => c,
         Err(e) if e.use_stderr() && subcommand_in(argv) == Some("council") => {
-            council::refuse(Some(format_in(argv)), &one_line(&e.render().to_string()))
+            council::refuse(format_in(argv), &one_line(&e.render().to_string()))
         }
         Err(e) => e.exit(),
     }
@@ -1044,9 +1029,12 @@ fn bool_str(v: bool) -> &'static str {
 
 const DEFAULT_BASE_URL: &str = "https://api.search.brave.com";
 const DEFAULT_TIMEOUT: u64 = 30;
-/// `--enable-research` searches server-side and can stream nothing for minutes.
+/// `--enable-research` searches server-side for minutes and streams nothing while it
+/// synthesises — measured silences up to 176s, and Brave publishes a SimpleQA p99 of ~300s.
 const DEFAULT_RESEARCH_TIMEOUT: u64 = 300;
-/// A day: nothing legitimate comes close, and a huge value overflows ureq's `Instant` maths.
+/// A day. Nothing legitimate comes close, and a large enough value (measured: 2^63
+/// seconds) overflows the `Instant` maths inside ureq and panics — exit 101, or SIGABRT in
+/// release, neither of them a documented outcome.
 const MAX_TIMEOUT: u64 = 86_400;
 /// `DEFAULT_TIMEOUT` is range-checked at runtime on every call; the research default is the one
 /// value `answers_timeouts` can return without passing through that check.
@@ -1062,12 +1050,18 @@ fn main() {
         return;
     }
 
-    // The global flags are validated here, so council's refusals for them are built here too.
+    // Council reports a bad global flag in its `--format`. Other commands print plain text.
     let council_format = match &cli.command {
-        Command::Council(a) => Some(a.format().to_string()),
+        Command::Council(a) => Some(a.format.as_str()),
         _ => None,
     };
-    let refuse = |msg: &str| -> ! { council::refuse(council_format.as_deref(), msg) };
+    let refuse = |msg: &str| -> ! {
+        if let Some(format) = council_format {
+            council::refuse(format, msg)
+        }
+        eprintln!("error: {msg}");
+        std::process::exit(2)
+    };
 
     let config = match config::load_config(cfg_path) {
         Ok(c) => c,
@@ -1084,6 +1078,22 @@ fn main() {
         Err(msg) => refuse(&msg),
     };
 
+    if let Some(v) = std::env::var_os("BX_LOOPBACK_PROXY").filter(|v| !v.is_empty()) {
+        match check_loopback_proxy(v.to_str().unwrap_or_default()) {
+            Ok(p) => api::LOOPBACK_PROXY.set(p).ok(),
+            Err(msg) => refuse(&msg),
+        };
+    }
+
+    // A SOCKS proxy in the environment is refused, unless the base URL is loopback, which uses
+    // no environment proxy. Council makes this check itself, for each of its base URLs.
+    if council_format.is_none()
+        && base.starts_with("https://")
+        && let Some(var) = api::socks_proxy_var(|v| std::env::var(v).ok())
+    {
+        refuse(&api::socks_refusal(var));
+    }
+
     // `answers` picks its own default per request, so it needs the unresolved value.
     let configured_timeout = cli.timeout.or(config.timeout);
     let timeout = configured_timeout.unwrap_or(DEFAULT_TIMEOUT);
@@ -1093,12 +1103,13 @@ fn main() {
         ));
     }
 
-    let ep = cli.endpoint.as_deref();
-    // Before `parse_extra`, which exits in prose: council refuses these outright, in its format.
-    if council_format.is_some() && (!cli.extra.is_empty() || ep.is_some()) {
+    // Checked before `parse_extra`, which prints plain text and exits. Council refuses both
+    // flags in its own format.
+    if council_format.is_some() && (!cli.extra.is_empty() || cli.endpoint.is_some()) {
         refuse("--extra and --endpoint are not supported by council");
     }
     let extras = parse_extra(&cli.extra);
+    let ep = cli.endpoint.as_deref();
 
     if let Some(ep) = ep
         && let Err(msg) = check_endpoint(ep)
@@ -1106,14 +1117,17 @@ fn main() {
         refuse(&msg);
     }
 
-    // Last, because it can prompt and write a config file: a bad flag is refused first. Sources
-    // are trimmed, so the header check catches an interior control character as a bad argument.
+    // Last, because it can prompt and write a config file: a command with a bad flag must
+    // be rejected before bx asks the user for a key it will not get to use. Sources are
+    // trimmed, so the check catches an interior control character — which ureq rejects
+    // while building the request, surfacing as exit 5 rather than a bad argument.
     let api_key = match &cli.command {
-        // Council never prompts: it refuses a missing key itself, in the caller's format, and
-        // only when the run searches.
-        Command::Council(_) => {
-            configured_api_key(cli.api_key.clone(), config.api_key.clone()).unwrap_or_default()
-        }
+        // Council does not prompt for a key. It refuses a missing one itself, in the caller's
+        // format, and only when the run searches.
+        Command::Council(_) => lookup_api_key(cli.api_key, config.api_key)
+            // 4. Legacy ~/.config/brave-search/api_key file, read but not migrated
+            .or_else(config::load_legacy_api_key)
+            .unwrap_or_default(),
         _ => {
             let k = resolve_api_key(cli.api_key, config.api_key, cfg_path);
             validate_header_value("X-Subscription-Token", &k);
@@ -1222,11 +1236,26 @@ fn check_base_url(url: &str) -> Result<Cow<'_, str>, String> {
     }))
 }
 
+/// `BX_LOOPBACK_PROXY` must be a loopback `http://` URL that `check_base_url` accepts, with no
+/// path, because the API key crosses the proxy in cleartext. The value is not echoed, since it
+/// can hold a password.
+fn check_loopback_proxy(v: &str) -> Result<ureq::Proxy, String> {
+    check_base_url(v)
+        .ok()
+        .filter(|u| u.strip_prefix("http://").is_some_and(|a| !a.contains('/')))
+        .and_then(|u| ureq::Proxy::new(&u).ok())
+        .ok_or_else(|| {
+            "BX_LOOPBACK_PROXY must be http://127.0.0.1:<port>, http://[::1]:<port> or \
+             http://localhost:<port>"
+                .into()
+        })
+}
+
 /// Splits a URL authority into host and optional port.
 ///
 /// IPv6 addresses must be bracketed per RFC 3986 (`[::1]:8080`); the returned
 /// host is the bare address without brackets. Port 0 is rejected.
-pub(crate) fn parse_authority(authority: &str) -> Result<(&str, Option<u16>), String> {
+fn parse_authority(authority: &str) -> Result<(&str, Option<u16>), String> {
     let parse_port = |s: &str| -> Result<u16, String> {
         match s.parse::<u16>() {
             Ok(0) => Err("port 0 is not allowed".into()),
@@ -1266,7 +1295,7 @@ pub(crate) fn parse_authority(authority: &str) -> Result<(&str, Option<u16>), St
 /// Returns the first resolved address formatted for URL insertion (bracketed
 /// for IPv6). Checks ALL addresses — not just the first — to guard against
 /// poisoned DNS entries that mix loopback with non-loopback results.
-pub(crate) fn resolve_localhost(host: &str, port: u16) -> Result<String, String> {
+fn resolve_localhost(host: &str, port: u16) -> Result<String, String> {
     let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|e| {
@@ -1302,20 +1331,8 @@ fn non_empty_env(var: &str) -> Option<String> {
     std::env::var(var).ok().and_then(config::trim_non_empty)
 }
 
-/// The key as configured, in the documented order, with no prompt, migration or exit, so council
-/// sees `--api-key` and `--config` without onboarding.
-fn configured_api_key(
-    cli_api_key: Option<String>,
-    config_api_key: Option<String>,
-) -> Option<String> {
-    set_api_key(cli_api_key, config_api_key)
-        // 4. Legacy ~/.config/brave-search/api_key file, read but not migrated
-        .or_else(config::load_legacy_api_key)
-}
-
-/// Steps 1–3 of the order: the sources that are pure lookups. Shared so that reporting the key
-/// and resolving it cannot drift apart.
-fn set_api_key(cli_api_key: Option<String>, config_api_key: Option<String>) -> Option<String> {
+/// Sources 1 to 3, which are only read. `resolve_api_key` and council share them.
+fn lookup_api_key(cli_api_key: Option<String>, config_api_key: Option<String>) -> Option<String> {
     // 1. --api-key flag / BRAVE_SEARCH_API_KEY env (handled by clap)
     cli_api_key
         .and_then(config::trim_non_empty)
@@ -1330,7 +1347,7 @@ fn resolve_api_key(
     config_api_key: Option<String>,
     cfg_path: Option<&Path>,
 ) -> String {
-    if let Some(k) = set_api_key(cli_api_key, config_api_key) {
+    if let Some(k) = lookup_api_key(cli_api_key, config_api_key) {
         return k;
     }
     // 4. Legacy ~/.config/brave-search/api_key file → auto-migrate
@@ -1771,10 +1788,12 @@ fn cmd_spellcheck(
     api::get(base, &path, key, timeout);
 }
 
-/// The two deadlines an answers request needs: `dial` to the first byte, `read` for silence once
-/// streaming (the whole budget when blocking). Research earns a longer `read`, never a longer
-/// dial, or a dead host would take minutes to report. Read from the merged body, so every input
-/// path agrees.
+/// The two deadlines an answers request needs. `dial` bounds getting to the first byte; `read`
+/// bounds silence once the answer is streaming, and is the whole budget for a blocking request.
+/// Research pauses for minutes, so it earns a longer `read` — never a longer dial, or a dead host
+/// would take five minutes to report. Read from the merged body, so `--enable-research`,
+/// `--extra enable_research=…` and a stdin body all agree, in both input modes; a numeric `1`
+/// there is read but left on the wire as-is, which the API either accepts or rejects quickly.
 fn answers_timeouts(configured: Option<u64>, body: &serde_json::Value) -> (u64, u64) {
     let read = configured.unwrap_or(match query::json_bool(&body["enable_research"]) {
         Some(true) => DEFAULT_RESEARCH_TIMEOUT,
@@ -1784,7 +1803,8 @@ fn answers_timeouts(configured: Option<u64>, body: &serde_json::Value) -> (u64, 
 }
 
 /// The transport the merged body asks for, written back as a real boolean so the request and
-/// the parser agree; `--extra` types a bare `0` as a number.
+/// the parser can never disagree. `--extra` types a bare `0` as a number, and dispatching on
+/// the flag instead is what made `--extra stream=false` send JSON and then parse it as SSE.
 fn resolve_stream(body: &mut serde_json::Value, default: bool) -> bool {
     let stream = query::json_bool(&body["stream"]).unwrap_or(default);
     // `as_object_mut`, not `body["stream"] = …`: `IndexMut` panics on the non-object body a
