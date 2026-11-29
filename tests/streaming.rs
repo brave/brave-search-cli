@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 
 use tempfile::{NamedTempFile, TempDir};
 
+mod common;
+use common::{Bounded, bx_in, finish};
+
 /// How long a stalling server holds the connection open. Must comfortably exceed the
 /// `--timeout` under test so that bx's timeout fires first, not the server hanging up.
 const STALL: Duration = Duration::from_secs(15);
@@ -172,10 +175,8 @@ fn write_chunk(sock: &mut TcpStream, body: &str) -> std::io::Result<()> {
     sock.flush()
 }
 
-/// Everything the binary can read from its environment, redirected away from the
-/// developer's own: both API-key variables, the base URL, every proxy variable ureq's
-/// `Proxy::try_from_env` consults, and the home directories `dirs` derives the config path
-/// from — `resolve_api_key`'s legacy fallback would otherwise *migrate and delete* a real
+/// The sandbox, pointed at the local server. Its private home matters: `resolve_api_key`'s
+/// legacy fallback would otherwise *migrate and delete* a real
 /// `~/.config/brave-search/api_key`.
 ///
 /// The temporaries are returned because they must outlive the child: a `NamedTempFile`
@@ -191,21 +192,12 @@ fn bx(port: u16) -> (Command, NamedTempFile, TempDir) {
 fn bx_argv(port: u16, argv: &[&str]) -> (Command, NamedTempFile, TempDir) {
     let cfg = NamedTempFile::new().unwrap();
     let home = TempDir::new().unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bx"));
+    let mut cmd = bx_in(home.path());
     cmd.args(argv)
         .args(["--api-key", "TEST"])
         .args(["--base-url", &format!("http://127.0.0.1:{port}")])
         .arg("--config")
-        .arg(cfg.path())
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path().join(".config"))
-        .env_remove("BRAVE_SEARCH_API_KEY")
-        .env_remove("BRAVE_API_KEY")
-        .env_remove("BRAVE_SEARCH_BASE_URL")
-        .env("NO_PROXY", "*");
-    for var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-        cmd.env_remove(var).env_remove(var.to_lowercase());
-    }
+        .arg(cfg.path());
     (cmd, cfg, home)
 }
 
@@ -213,7 +205,7 @@ fn bx_argv(port: u16, argv: &[&str]) -> (Command, NamedTempFile, TempDir) {
 fn run_bx(port: u16, args: &[&str]) -> (Output, Duration) {
     let (mut cmd, _cfg, _home) = bx(port);
     let started = Instant::now();
-    let output = cmd.args(args).output().unwrap();
+    let output = cmd.args(args).bounded_output();
     (output, started.elapsed())
 }
 
@@ -222,11 +214,8 @@ fn run_bx(port: u16, args: &[&str]) -> (Output, Duration) {
 #[test]
 fn stream_outlives_the_timeout_while_chunks_keep_arriving() {
     // 3s of streaming under a 2s timeout: fine, because no single gap comes close to 2s.
-    // Anchoring the deadline to the response headers instead would abort this at 2s.
-    //
-    // This is also the tripwire for the ureq upgrade. ureq#1194 (merged, unreleased as of
-    // 3.4.0) makes `timeout_recv_body` a *total* budget rather than one re-armed per read; the
-    // day that ships, this test goes red and `streaming_agent` needs rethinking, not the test.
+    // Anchoring the deadline to the response headers, or any total budget (`recv_body` since
+    // ureq 3.4.1), would abort this at 2s.
     const CHUNKS: usize = 10;
     let port = serve_sse(CHUNKS, Duration::from_millis(300), true);
     let (out, elapsed) = run_bx(port, &["--timeout", "2"]);
@@ -327,7 +316,7 @@ fn a_config_file_timeout_bounds_a_research_stream() {
     std::fs::write(cfg.path(), r#"{"timeout": 2}"#).unwrap();
 
     let started = Instant::now();
-    let out = cmd.arg("--enable-research").output().unwrap();
+    let out = cmd.arg("--enable-research").bounded_output();
     let elapsed = started.elapsed();
 
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -417,13 +406,24 @@ fn a_timeout_mid_line_emits_nothing_partial() {
     assert!(elapsed < PATIENCE, "took {elapsed:?}");
 }
 
+/// The blocking path's `--timeout` bounds the whole call: a body that keeps arriving, with no
+/// read ever silent, is cut off at it.
+#[test]
+fn a_dribbled_blocking_body_cannot_outlive_the_timeout() {
+    let port = serve_sse(100, Duration::from_millis(200), false);
+    let (out, elapsed) = run_bx(port, &["--no-stream", "--timeout", "2"]);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(5), "{stderr}");
+    assert!(out.stdout.is_empty(), "leaked {:?}", out.stdout);
+    assert!(elapsed < PATIENCE, "took {elapsed:?}");
+}
+
 #[test]
 fn a_connection_that_cannot_be_made_is_a_network_error() {
-    // Nothing is listening: the generic transport-error arm, which no other test reaches.
-    let port = TcpListener::bind("127.0.0.1:0")
-        .map(|l| l.local_addr().unwrap().port())
-        .unwrap(); // listener dropped, so the port is closed
-    let (out, elapsed) = run_bx(port, &["--timeout", "5"]);
+    // Nothing is listening: the generic transport-error arm, which no other test reaches. Port 1,
+    // not a freed ephemeral one a parallel test's server can take.
+    let (out, elapsed) = run_bx(1, &["--timeout", "5"]);
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(5), "{stderr}");
@@ -431,11 +431,59 @@ fn a_connection_that_cannot_be_made_is_a_network_error() {
     assert!(elapsed < PATIENCE, "took {elapsed:?}");
 }
 
+/// Covers the GET, POST and streaming POST builders: with a proxy in the environment, each
+/// still dials a loopback base URL itself.
+#[test]
+fn a_loopback_base_url_is_dialled_directly_whatever_proxy_the_environment_names() {
+    for (argv, head, body) in [
+        (["images", "q"], JSON, "{}"),
+        (["web", "q"], JSON, "{}"),
+        (["answers", "q"], SSE, "data: {}\n\ndata: [DONE]\n\n"),
+    ] {
+        let port = serve_raw(head, body);
+        let (proxy, seen) = common::recording_proxy();
+        let (mut cmd, _cfg, _home) = bx_argv(port, &argv);
+        let out = cmd
+            .args(["--timeout", "5"])
+            .env_remove("NO_PROXY")
+            .env("HTTPS_PROXY", proxy)
+            .bounded_output();
+
+        let seen = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+        assert!(seen.is_empty(), "{argv:?}: the proxy was sent:\n{seen}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "{}\n", "{argv:?}");
+    }
+}
+
+/// The sandbox setup: nothing listens on the base URL here, and `BX_LOOPBACK_PROXY` names the way
+/// to the host that does. A proxy the environment names for everything else still sees nothing.
+#[test]
+fn a_named_loopback_proxy_carries_a_loopback_base_url() {
+    let port = serve_raw(JSON, "{}");
+    let (proxy, asked) = common::tunnel_proxy(port);
+    let (ambient, seen) = common::recording_proxy();
+    let (mut cmd, _cfg, _home) = bx_argv(1, &["web", "q"]);
+    let out = cmd
+        .args(["--timeout", "5"])
+        .env_remove("NO_PROXY")
+        .env("ALL_PROXY", ambient)
+        .env("BX_LOOPBACK_PROXY", proxy)
+        .bounded_output();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "{}\n", "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(*asked.lock().unwrap(), ["CONNECT 127.0.0.1:1 HTTP/1.1"]);
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "the ambient proxy was used"
+    );
+}
+
 #[test]
 fn missing_response_headers_time_out() {
-    // The header wait has no timeout of its own; it inherits the send-phase deadline. ureq
-    // therefore blames `send request`, so bx renames the phase — but the assertion stays
-    // off the exact wording, which is a ureq implementation detail.
+    // ureq names the phase `receive response`; bx renames it, so the assertion stays off ureq's
+    // wording.
     let port = serve_silence();
     let (out, elapsed) = run_bx(port, &["--timeout", "2"]);
 
@@ -444,6 +492,31 @@ fn missing_response_headers_time_out() {
     assert!(stderr.contains("no response headers"), "stderr: {stderr}");
     assert!(elapsed >= Duration::from_secs(2), "gave up in {elapsed:?}");
     assert!(elapsed < PATIENCE, "hung for {elapsed:?}");
+}
+
+/// A head trickled a byte at a time never goes silent, so only the head's own total budget
+/// stops it; the per-read bound alone would wait until the server gave up.
+#[test]
+fn a_trickled_header_is_bounded_by_the_dial_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let Ok((mut sock, _)) = listener.accept() else {
+            return;
+        };
+        let _ = read_request(&mut sock);
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nX-Slow: ");
+        let started = Instant::now();
+        while started.elapsed() < STALL && sock.write_all(b"a").is_ok() {
+            thread::sleep(Duration::from_millis(500));
+        }
+    });
+    let (out, elapsed) = run_bx(port, &["--timeout", "2"]);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(5), "stderr: {stderr}");
+    assert!(stderr.contains("no response headers"), "stderr: {stderr}");
+    assert!(elapsed < PATIENCE, "took {elapsed:?}");
 }
 
 // ── what reaches stdout ──────────────────────────────────────────────
@@ -821,7 +894,7 @@ fn run_stdin(head: &str, reply: &str, stdin: &str, args: &[&str]) -> (Output, St
         .unwrap()
         .write_all(stdin.as_bytes())
         .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = finish(child);
     let sent = sent.recv_timeout(PATIENCE).unwrap_or_default();
     (out, sent)
 }
@@ -914,7 +987,7 @@ fn closed_reader_stops_the_stream() {
     reader.read_line(&mut first).unwrap();
     drop(reader);
 
-    let out = child.wait_with_output().unwrap();
+    let out = finish(child);
     let elapsed = started.elapsed();
 
     assert_eq!(first.trim(), "{\"n\":0}");
@@ -945,7 +1018,7 @@ fn a_reader_that_leaves_before_the_first_record_is_still_a_clean_stop() {
         .unwrap();
     drop(child.stdout.take());
 
-    let out = child.wait_with_output().unwrap();
+    let out = finish(child);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
@@ -967,7 +1040,7 @@ fn a_closed_reader_on_the_blocking_path_is_also_a_clean_stop() {
         .unwrap();
     drop(child.stdout.take());
 
-    let out = child.wait_with_output().unwrap();
+    let out = finish(child);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
@@ -1003,8 +1076,7 @@ fn output_that_cannot_be_written_is_never_reported_as_success() {
             .args(["--timeout", "5"])
             .stdout(Stdio::from(full))
             .stderr(Stdio::piped())
-            .output()
-            .unwrap();
+            .bounded_output();
 
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{argv:?}: {stderr}");

@@ -1,6 +1,8 @@
 mod api;
 mod config;
+mod council;
 mod query;
+mod tty;
 
 use std::borrow::Cow;
 use std::net::{IpAddr, ToSocketAddrs};
@@ -9,8 +11,9 @@ use std::path::Path;
 use clap::{Args, Parser, Subcommand};
 
 /// Search the Web via Brave's independent index. The only search API with its own Web index at
-/// scale. Truly independent, lightning-fast, and built to power AI apps. Private and secure, your
-/// queries never leave Brave.
+/// scale. Truly independent, lightning-fast, and built to power AI apps. Your queries never
+/// leave Brave, except under `council`, which sends your subject, its LLMs' search queries and
+/// the search results to the LLMs' providers.
 ///
 /// All commands output JSON to stdout, errors to stderr.
 /// API key: https://api-dashboard.search.brave.com
@@ -19,6 +22,7 @@ use clap::{Args, Parser, Subcommand};
 ///   Looking up docs, APIs, errors, code patterns? → context (default, recommended)
 ///   Need a synthesized answer with citations? → answers
 ///   Need raw search results or result filtering? → web
+///   Want the collective intelligence of frontier AI models? → council (paid; $10 default limit)
 ///   Other: news, images, videos, places, suggest, spellcheck
 ///   Restrict to / exclude specific domains? → --include-site / --exclude-site on context/web/news
 ///   Custom ranking (boost docs, discard spam)? → --goggles on context/web/news
@@ -31,6 +35,7 @@ use clap::{Args, Parser, Subcommand};
 ///   bx "tokio spawn async task example" # RAG grounding (= bx context)
 ///   bx answers "how does Rust's borrow checker work?" # AI answer
 ///   bx web "site:docs.rs reqwest" | jq . # web search
+///   bx council @design.md --task design-review --dry-run # LLM panel review: the plan, no cost
 #[derive(Parser)]
 #[command(name = "bx", version, verbatim_doc_comment)]
 struct Cli {
@@ -229,6 +234,50 @@ enum Command {
     ///   bx descriptions PLACE_ID_1 PLACE_ID_2 | jq '.results[].description'
     #[command(verbatim_doc_comment, hide = true)]
     Descriptions(DescriptionsArgs),
+
+    /// Harness the collective intelligence of frontier AI models, grounded in live Brave Search
+    ///
+    /// council puts the collective intelligence of frontier AI models to work on one subject, and grounds
+    /// every one of them in the live Web through full access to Brave Search's independent index. You get
+    /// several researched replies side by side, each written without sight of the others. Use it to
+    /// research a topic, review a plan or a change, weigh a decision, check a claim, or generate ideas.
+    /// Members read your subject and search; they cannot open your files or run code. Your subject goes
+    /// to each member's provider, search queries go to the Brave Search API, and the results go back to
+    /// that provider. By default a run stops at $10 and a member at 15 minutes.
+    ///
+    /// START
+    ///   bx council doctor                  checks keys and panels; exits 2 if a check fails
+    ///   bx council @design.md --task design-review --dry-run    prints the plan; bills nothing
+    ///   bx council @design.md --task design-review --out ./r1 >r1.json 2>r1.log &
+    ///   bx council status ./r1             reports that run's progress
+    ///   git diff main | bx council - --task code-review --max-usd 5
+    ///   bx council "Which Rust HTTP clients support HTTP/3?"    no --task runs the default, ask
+    ///
+    /// KEYS     Any model on Anthropic, OpenAI or OpenRouter can join the panel.
+    ///          @default (Anthropic, OpenAI, Moonshot, Z.ai) uses OPENROUTER_API_KEY and ANTHROPIC_API_KEY;
+    ///          @fast or --via openrouter needs only the first. Search needs BRAVE_SEARCH_API_KEY unless
+    ///          --tools none. `bx council set-key` stores provider keys, `bx config set-key` the Brave key.
+    ///
+    /// SUBJECT  Say what the subject is, include the text to work on, say what is out of scope or
+    ///          already decided, and end with numbered requests. The subject counts as input on every
+    ///          round of every member, so a short subject costs less.
+    ///
+    /// RESULT   stdout is manifest.json and stderr names the run directory. Read index.md first, then
+    ///          quorum.delivered, members[].action and hint in the manifest. Exit 0 means --min-quorum
+    ///          replies were delivered (default: a majority of the panel), so some members can be
+    ///          rejected. A rejected member's file keeps what the member wrote. To run rejected members
+    ///          again, pass hint's -m list, and raise --max-seconds if the time limit stopped them.
+    ///          `bx council findings` prints a run as JSON split by heading.
+    ///
+    /// TRUST    `delivered` means a reply arrived whole and has the task's headings or enough text. bx
+    ///          does not check that a reply is right. Verify a finding before you act on it.
+    ///
+    /// CONFIG   council.json holds provider keys, panels, aliases, rates, default_task, max_usd and
+    ///          zdr; --config does not redirect it. `bx council doctor` prints its path and what
+    ///          each provider retains. bx asks OpenRouter for zero data retention (ZDR) unless zdr is
+    ///          false. BX_LOOPBACK_PROXY sets a proxy for http:// base URLs. SOCKS proxies are refused.
+    #[command(verbatim_doc_comment)]
+    Council(council::CouncilArgs),
 
     /// Manage configuration — set-key, show-key, show, path
     ///
@@ -828,6 +877,7 @@ const SUBCOMMANDS: &[&str] = &[
     "spellcheck",
     "pois",
     "descriptions",
+    "council",
     "config",
     "help",
 ];
@@ -842,17 +892,17 @@ fn inject_default_subcommand() -> Vec<String> {
     inject_default_subcommand_impl(args)
 }
 
-fn inject_default_subcommand_impl(mut args: Vec<String>) -> Vec<String> {
-    // Flags that consume the next argument as a value
-    const VALUE_FLAGS: &[&str] = &[
-        "--api-key",
-        "--base-url",
-        "--timeout",
-        "--config",
-        "--extra",
-        "--endpoint",
-    ];
+/// The global flags that take a value.
+const VALUE_FLAGS: &[&str] = &[
+    "--api-key",
+    "--base-url",
+    "--timeout",
+    "--config",
+    "--extra",
+    "--endpoint",
+];
 
+fn inject_default_subcommand_impl(mut args: Vec<String>) -> Vec<String> {
     let mut i = 1; // skip binary name
     while i < args.len() {
         if args[i] == "--" {
@@ -883,6 +933,69 @@ fn inject_default_subcommand_impl(mut args: Vec<String>) -> Vec<String> {
     }
 
     args // no positional found (e.g. `bx --help`)
+}
+
+/// The argv tokens before `--`, without the binary name and without the values of `VALUE_FLAGS`.
+fn walk(args: &[String]) -> impl Iterator<Item = &str> {
+    let mut value = false;
+    args.iter()
+        .skip(1)
+        .map(String::as_str)
+        .take_while(|a| *a != "--")
+        .filter(move |a| {
+            let was = value;
+            // `!was`, so a value that spells a value flag is not read as one.
+            value = !was && VALUE_FLAGS.contains(a);
+            !was
+        })
+}
+
+/// The sub-command clap routes to, read from the argv `inject_default_subcommand` returns. Used
+/// when the parse fails, which leaves no `Cli` to ask.
+fn subcommand_in(args: &[String]) -> Option<&str> {
+    walk(args).find(|a| !a.starts_with('-'))
+}
+
+/// The `--format` value, read from argv because the parse failed. `json`, council's default,
+/// when the flag is absent.
+fn format_in(args: &[String]) -> &str {
+    let mut fmt = "json";
+    let mut it = walk(args);
+    while let Some(a) = it.next() {
+        if let Some(v) = a.strip_prefix("--format=") {
+            fmt = v;
+        } else if a == "--format"
+            && let Some(v) = it.next()
+        {
+            fmt = v;
+        }
+    }
+    fmt
+}
+
+/// clap's error as one line, without its usage block, for the `message` of the JSON error.
+fn one_line(rendered: &str) -> String {
+    rendered
+        .lines()
+        .take_while(|l| !l.starts_with("Usage:") && !l.starts_with("For more information"))
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        // `council::refuse` adds `error: ` itself.
+        .map(|l| l.strip_prefix("error: ").unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Parses argv. A clap error under `council` is refused in council's format (JSON unless
+/// `--format text`). Other commands, `--help` and `--version` keep clap's output and exit code.
+fn parse_or_refuse(argv: &[String]) -> Cli {
+    match Cli::try_parse_from(argv) {
+        Ok(c) => c,
+        Err(e) if e.use_stderr() && subcommand_in(argv) == Some("council") => {
+            council::refuse(format_in(argv), &one_line(&e.render().to_string()))
+        }
+        Err(e) => e.exit(),
+    }
 }
 
 /// Parses --extra KEY=VALUE pairs. Returns borrowed slices into the input.
@@ -926,7 +1039,7 @@ const MAX_TIMEOUT: u64 = 86_400;
 const _: () = assert!(DEFAULT_RESEARCH_TIMEOUT >= 1 && DEFAULT_RESEARCH_TIMEOUT <= MAX_TIMEOUT);
 
 fn main() {
-    let cli = Cli::parse_from(inject_default_subcommand());
+    let cli = parse_or_refuse(&inject_default_subcommand());
     let cfg_path = cli.config.as_deref();
 
     // Config subcommand doesn't need an API key.
@@ -935,12 +1048,22 @@ fn main() {
         return;
     }
 
+    // Council reports a bad global flag in its `--format`. Other commands print plain text.
+    let council_format = match &cli.command {
+        Command::Council(a) => Some(a.format.as_str()),
+        _ => None,
+    };
+    let refuse = |msg: &str| -> ! {
+        if let Some(format) = council_format {
+            council::refuse(format, msg)
+        }
+        eprintln!("error: {msg}");
+        std::process::exit(2)
+    };
+
     let config = match config::load_config(cfg_path) {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(2);
-        }
+        Err(e) => refuse(&e),
     };
 
     let base_raw: Cow<'static, str> = cli
@@ -950,36 +1073,65 @@ fn main() {
 
     let base = match check_base_url(&base_raw) {
         Ok(url) => url,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            std::process::exit(2);
-        }
+        Err(msg) => refuse(&msg),
     };
+
+    if let Some(v) = std::env::var_os("BX_LOOPBACK_PROXY").filter(|v| !v.is_empty()) {
+        match check_loopback_proxy(v.to_str().unwrap_or_default()) {
+            Ok(p) => api::LOOPBACK_PROXY.set(p).ok(),
+            Err(msg) => refuse(&msg),
+        };
+    }
+
+    // A SOCKS proxy in the environment is refused, unless the base URL is loopback, which uses
+    // no environment proxy. Council makes this check itself, for each of its base URLs.
+    if council_format.is_none()
+        && base.starts_with("https://")
+        && let Some(var) = api::socks_proxy_var(|v| std::env::var(v).ok())
+    {
+        refuse(&api::socks_refusal(var));
+    }
 
     // `answers` picks its own default per request, so it needs the unresolved value.
     let configured_timeout = cli.timeout.or(config.timeout);
     let timeout = configured_timeout.unwrap_or(DEFAULT_TIMEOUT);
     if timeout == 0 || timeout > MAX_TIMEOUT {
-        eprintln!("error: timeout must be between 1 and {MAX_TIMEOUT} seconds");
-        std::process::exit(2);
+        refuse(&format!(
+            "timeout must be between 1 and {MAX_TIMEOUT} seconds"
+        ));
     }
 
+    // Checked before `parse_extra`, which prints plain text and exits. Council refuses both
+    // flags in its own format.
+    if council_format.is_some() && (!cli.extra.is_empty() || cli.endpoint.is_some()) {
+        refuse("--extra and --endpoint are not supported by council");
+    }
     let extras = parse_extra(&cli.extra);
     let ep = cli.endpoint.as_deref();
 
-    if let Some(ep) = ep {
-        if let Err(msg) = check_endpoint(ep) {
-            eprintln!("error: {msg}");
-            std::process::exit(2);
-        }
+    if let Some(ep) = ep
+        && let Err(msg) = check_endpoint(ep)
+    {
+        refuse(&msg);
     }
 
     // Last, because it can prompt and write a config file: a command with a bad flag must
     // be rejected before bx asks the user for a key it will not get to use. Sources are
     // trimmed, so the check catches an interior control character — which ureq rejects
     // while building the request, surfacing as exit 5 rather than a bad argument.
-    let api_key = resolve_api_key(cli.api_key, config.api_key, cfg_path);
-    validate_header_value("X-Subscription-Token", &api_key);
+    let api_key = match &cli.command {
+        // Council does not prompt for a key. It refuses a missing one itself, in the caller's
+        // format, and only when the run searches.
+        Command::Council(_) => lookup_api_key(cli.api_key, config.api_key)
+            // 4. Legacy ~/.config/brave-search/api_key file, read but not migrated
+            .or_else(config::load_legacy_api_key)
+            .unwrap_or_default(),
+        _ => {
+            let k = resolve_api_key(cli.api_key, config.api_key, cfg_path);
+            validate_header_value("X-Subscription-Token", &k);
+            k
+        }
+    };
 
     match cli.command {
         Command::Context(args) => cmd_context(&base, &api_key, args, &extras, ep, timeout),
@@ -997,6 +1149,7 @@ fn main() {
         Command::Descriptions(args) => {
             cmd_descriptions(&base, &api_key, args, &extras, ep, timeout)
         }
+        Command::Council(args) => council::main(args, &base, &api_key, timeout),
         Command::Config { .. } => unreachable!(),
     }
 }
@@ -1081,6 +1234,21 @@ fn check_base_url(url: &str) -> Result<Cow<'_, str>, String> {
     }))
 }
 
+/// `BX_LOOPBACK_PROXY` must be a loopback `http://` URL that `check_base_url` accepts, with no
+/// path, because the API key crosses the proxy in cleartext. The value is not echoed, since it
+/// can hold a password.
+fn check_loopback_proxy(v: &str) -> Result<ureq::Proxy, String> {
+    check_base_url(v)
+        .ok()
+        .filter(|u| u.strip_prefix("http://").is_some_and(|a| !a.contains('/')))
+        .and_then(|u| ureq::Proxy::new(&u).ok())
+        .ok_or_else(|| {
+            "BX_LOOPBACK_PROXY must be http://127.0.0.1:<port>, http://[::1]:<port> or \
+             http://localhost:<port>"
+                .into()
+        })
+}
+
 /// Splits a URL authority into host and optional port.
 ///
 /// IPv6 addresses must be bracketed per RFC 3986 (`[::1]:8080`); the returned
@@ -1161,21 +1329,23 @@ fn non_empty_env(var: &str) -> Option<String> {
     std::env::var(var).ok().and_then(config::trim_non_empty)
 }
 
+/// Sources 1 to 3, which are only read. `resolve_api_key` and council share them.
+fn lookup_api_key(cli_api_key: Option<String>, config_api_key: Option<String>) -> Option<String> {
+    // 1. --api-key flag / BRAVE_SEARCH_API_KEY env (handled by clap)
+    cli_api_key
+        .and_then(config::trim_non_empty)
+        // 2. BRAVE_API_KEY fallback (alternate env name used by some tooling)
+        .or_else(|| non_empty_env("BRAVE_API_KEY"))
+        // 3. Config file (filter empty — api_key = "" deserializes as Some(""))
+        .or_else(|| config_api_key.and_then(config::trim_non_empty))
+}
+
 fn resolve_api_key(
     cli_api_key: Option<String>,
     config_api_key: Option<String>,
     cfg_path: Option<&Path>,
 ) -> String {
-    // 1. --api-key flag / BRAVE_SEARCH_API_KEY env (handled by clap)
-    if let Some(k) = cli_api_key.and_then(config::trim_non_empty) {
-        return k;
-    }
-    // 2. BRAVE_API_KEY fallback (alternate env name used by some tooling)
-    if let Some(k) = non_empty_env("BRAVE_API_KEY") {
-        return k;
-    }
-    // 3. Config file (filter empty — api_key = "" deserializes as Some(""))
-    if let Some(k) = config_api_key.and_then(config::trim_non_empty) {
+    if let Some(k) = lookup_api_key(cli_api_key, config_api_key) {
         return k;
     }
     // 4. Legacy ~/.config/brave-search/api_key file → auto-migrate
@@ -1665,7 +1835,7 @@ fn cmd_answers(
             eprintln!("error: stdin JSON exceeds maximum size ({MAX_INPUT_SIZE} bytes)");
             std::process::exit(2);
         }
-        let mut body: serde_json::Value = match serde_json::from_str(&buf) {
+        let mut body: serde_json::Value = match query::parse_json(&buf) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("error: invalid JSON on stdin: {e}");
@@ -1924,940 +2094,5 @@ fn cmd_descriptions(
 // ── Tests ────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::{CommandFactory, error::ErrorKind};
-
-    // ── answers flag conflicts ───────────────────────────────────────
-
-    /// All sixteen on/off combinations of the four flags, so a future edit cannot quietly
-    /// widen the rule (rejecting `--enable-citations --enable-entities`, which the API
-    /// supports) or narrow it. The predicate is the API's, spelled out.
-    #[test]
-    fn answers_rejects_exactly_the_combinations_the_api_rejects() {
-        for bits in 0..16u8 {
-            let [no_stream, citations, entities, research] =
-                [0, 1, 2, 3].map(|i: u8| bits >> i & 1 == 1);
-            let args = [
-                Some("bx"),
-                Some("answers"),
-                Some("q"),
-                no_stream.then_some("--no-stream"),
-                citations.then_some("--enable-citations"),
-                entities.then_some("--enable-entities"),
-                research.then_some("--enable-research"),
-            ];
-            // All three need the stream to deliver their tags, and citations and entities
-            // are not supported in research mode.
-            let rejected = (no_stream && (citations || entities || research))
-                || (research && (citations || entities));
-            let parsed = Cli::try_parse_from(args.into_iter().flatten());
-            assert_eq!(
-                parsed.is_err(),
-                rejected,
-                "{:?}",
-                args.into_iter().flatten().collect::<Vec<_>>()
-            );
-            if let Err(e) = parsed {
-                assert_eq!(e.kind(), ErrorKind::ArgumentConflict, "{bits:b}");
-            }
-        }
-    }
-
-    // ── answers_timeouts ─────────────────────────────────────────────
-
-    /// Guessing wrong towards 30s costs an actionable `no data for 30s — raise --timeout`;
-    /// guessing wrong towards 300s hangs an agent for five minutes. So only a value bx can
-    /// actually read as `true` earns the long read budget.
-    #[test]
-    fn answers_timeouts_is_long_only_for_research() {
-        for on in [serde_json::json!(true), serde_json::json!(1)] {
-            let body = serde_json::json!({"stream": true, "enable_research": on});
-            assert_eq!(
-                answers_timeouts(None, &body).1,
-                DEFAULT_RESEARCH_TIMEOUT,
-                "{body}"
-            );
-        }
-        for off in [
-            serde_json::json!(false),
-            serde_json::json!(0),
-            serde_json::json!("true"), // a string is not a request for research
-            serde_json::json!("yes"),
-            serde_json::json!(2),
-            serde_json::json!(null),
-        ] {
-            let body = serde_json::json!({"stream": true, "enable_research": off});
-            assert_eq!(answers_timeouts(None, &body).1, DEFAULT_TIMEOUT, "{body}");
-        }
-        assert_eq!(
-            answers_timeouts(None, &serde_json::json!({})).1,
-            DEFAULT_TIMEOUT
-        );
-    }
-
-    /// The research budget must never reach the dial phases: `streaming_agent` spends it on DNS,
-    /// connect and the wait for headers too, so a blackholed host would take five minutes to
-    /// report instead of thirty seconds.
-    #[test]
-    fn answers_timeouts_keeps_the_research_budget_off_the_dial_phases() {
-        let research = serde_json::json!({"enable_research": true});
-        assert_eq!(answers_timeouts(None, &research), (DEFAULT_TIMEOUT, 300));
-        // An explicit value governs both, in either direction.
-        assert_eq!(answers_timeouts(Some(600), &research), (600, 600));
-        assert_eq!(answers_timeouts(Some(2), &research), (2, 2));
-    }
-
-    /// The transport does not enter into it. The flags can no longer ask for a blocking
-    /// research call, but `--extra enable_research=true` and a stdin body still can.
-    #[test]
-    fn answers_timeouts_ignores_the_transport() {
-        let blocking = serde_json::json!({"stream": false, "enable_research": true});
-        assert_eq!(answers_timeouts(None, &blocking), (DEFAULT_TIMEOUT, 300));
-    }
-
-    /// A stdin body need not be an object; indexing one must not panic.
-    #[test]
-    fn answers_timeouts_survives_a_non_object_body() {
-        for body in [
-            serde_json::json!([1, 2, 3]),
-            serde_json::json!("string"),
-            serde_json::json!(42),
-            serde_json::json!(null),
-        ] {
-            assert_eq!(
-                answers_timeouts(None, &body),
-                (DEFAULT_TIMEOUT, DEFAULT_TIMEOUT),
-                "{body}"
-            );
-            assert_eq!(answers_timeouts(Some(7), &body), (7, 7), "{body}");
-        }
-    }
-
-    /// `--timeout 30 --enable-research` must stay 30. That the explicit value is
-    /// indistinguishable from the default once resolved is the whole reason `cmd_answers`
-    /// takes `Option<u64>` rather than `u64`.
-    #[test]
-    fn answers_timeouts_never_override_a_configured_value() {
-        let research = serde_json::json!({"enable_research": true});
-        assert_eq!(answers_timeouts(Some(5), &research), (5, 5));
-        assert_eq!(
-            answers_timeouts(Some(DEFAULT_TIMEOUT), &research),
-            (DEFAULT_TIMEOUT, DEFAULT_TIMEOUT)
-        );
-        assert_eq!(
-            answers_timeouts(Some(900), &serde_json::json!({})),
-            (900, 900)
-        );
-    }
-
-    /// Neither value ever passes main's `1..=MAX_TIMEOUT` guard, which runs on the configured
-    /// value before dispatch. A value outside that range panics inside ureq's `Instant` maths —
-    /// exit 101, or SIGABRT in release.
-    #[test]
-    fn answers_timeouts_always_return_usable_values() {
-        for body in [
-            serde_json::json!({}),
-            serde_json::json!({"enable_research": true}),
-            serde_json::json!({"enable_research": 1}),
-        ] {
-            let (dial, read) = answers_timeouts(None, &body);
-            assert!((1..=MAX_TIMEOUT).contains(&dial), "{body} → {dial}");
-            assert!((1..=MAX_TIMEOUT).contains(&read), "{body} → {read}");
-        }
-    }
-
-    // ── resolve_stream ───────────────────────────────────────────────
-
-    /// Dispatching on the flag sent a non-streaming request and then fed the JSON reply to
-    /// the SSE parser: exit 0 and no output. `stream=0` is the same bug one JSON type over,
-    /// because `--extra` types a bare `0` as a number.
-    #[test]
-    fn resolve_stream_follows_the_body_before_the_flag() {
-        for (v, want) in [
-            (serde_json::json!(false), false),
-            (serde_json::json!(0), false),
-            (serde_json::json!(true), true),
-            (serde_json::json!(1), true),
-        ] {
-            let mut body = serde_json::json!({"stream": v});
-            assert_eq!(resolve_stream(&mut body, !want), want, "{body}");
-        }
-    }
-
-    /// A value bx cannot read leaves the flag in charge — in both directions — and the body
-    /// is rewritten to match, so the request can never ask for one thing while bx parses
-    /// another.
-    #[test]
-    fn resolve_stream_writes_its_decision_back_into_the_body() {
-        for junk in [
-            serde_json::json!("false"),
-            serde_json::json!(2),
-            serde_json::json!(null),
-            serde_json::json!({}),
-        ] {
-            for default in [true, false] {
-                let mut body = serde_json::json!({"stream": junk});
-                assert_eq!(resolve_stream(&mut body, default), default, "{junk}");
-                assert_eq!(body["stream"], serde_json::json!(default), "{junk}");
-            }
-        }
-    }
-
-    /// A stdin body that omits `stream` gains it, so bx and the server cannot disagree
-    /// about the transport by defaulting differently.
-    #[test]
-    fn resolve_stream_adds_a_missing_key() {
-        let mut body = serde_json::json!({"messages": []});
-        assert!(resolve_stream(&mut body, true));
-        assert_eq!(body["stream"], serde_json::json!(true));
-    }
-
-    /// A container is no more readable as a boolean than a string is, and rewriting it must not
-    /// disturb anything else the caller sent.
-    #[test]
-    fn resolve_stream_replaces_a_container_and_leaves_its_neighbours_alone() {
-        for junk in [serde_json::json!([1, 2]), serde_json::json!({"a": 1})] {
-            let mut body = serde_json::json!({"stream": junk, "messages": [], "model": "m"});
-            assert!(!resolve_stream(&mut body, false), "{junk}");
-            assert_eq!(body["stream"], serde_json::json!(false), "{junk}");
-            assert_eq!(body["messages"], serde_json::json!([]), "{junk}");
-            assert_eq!(body["model"], serde_json::json!("m"), "{junk}");
-        }
-    }
-
-    /// A value already on the right side of the decision is returned untouched — the rewrite
-    /// exists to close a disagreement, not to normalise for its own sake.
-    #[test]
-    fn resolve_stream_leaves_a_correct_value_alone() {
-        let mut body = serde_json::json!({"stream": false});
-        assert!(!resolve_stream(&mut body, true));
-        assert_eq!(body, serde_json::json!({"stream": false}));
-    }
-
-    /// A stdin body need not be an object. `IndexMut` would panic here; `as_object_mut`
-    /// leaves it alone and lets the API reject it.
-    #[test]
-    fn resolve_stream_survives_a_non_object_body() {
-        let mut body = serde_json::json!([1, 2, 3]);
-        assert!(resolve_stream(&mut body, true));
-        assert_eq!(body, serde_json::json!([1, 2, 3]));
-        // …and the flag still decides, in both directions.
-        let mut body = serde_json::json!("string");
-        assert!(!resolve_stream(&mut body, false));
-        assert_eq!(body, serde_json::json!("string"));
-    }
-
-    #[test]
-    fn subcommands_list_matches_clap_enum() {
-        let cmd = Cli::command();
-        let mut clap_names: std::collections::HashSet<&str> =
-            cmd.get_subcommands().map(|s| s.get_name()).collect();
-
-        // "help" is implicitly added by clap but not returned by get_subcommands().
-        // We include it in SUBCOMMANDS so `bx help` isn't treated as a search query.
-        clap_names.insert("help");
-
-        let hardcoded: std::collections::HashSet<&str> = SUBCOMMANDS.iter().copied().collect();
-
-        let missing: Vec<&&str> = clap_names.difference(&hardcoded).collect();
-        let extra: Vec<&&str> = hardcoded.difference(&clap_names).collect();
-
-        assert!(
-            missing.is_empty(),
-            "Subcommands in clap but missing from SUBCOMMANDS: {missing:?}"
-        );
-        assert!(
-            extra.is_empty(),
-            "Entries in SUBCOMMANDS but not in clap: {extra:?}"
-        );
-    }
-
-    #[test]
-    fn check_header_value_accepts_normal_ascii() {
-        assert!(check_header_value("X-Test", "New York").is_ok());
-        assert!(check_header_value("X-Test", "America/Los_Angeles").is_ok());
-        assert!(check_header_value("X-Test", "90210").is_ok());
-        assert!(check_header_value("X-Test", "47.6062").is_ok());
-    }
-
-    #[test]
-    fn check_header_value_accepts_utf8() {
-        // Non-ASCII UTF-8 (accented city names) should pass our check.
-        // The http crate also accepts these (obs-text per RFC 7230).
-        assert!(check_header_value("X-Loc-City", "Zürich").is_ok());
-        assert!(check_header_value("X-Loc-City", "São Paulo").is_ok());
-    }
-
-    #[test]
-    fn check_header_value_rejects_newline() {
-        assert!(check_header_value("X-Test", "evil\ninjection").is_err());
-    }
-
-    #[test]
-    fn check_header_value_rejects_carriage_return() {
-        assert!(check_header_value("X-Test", "evil\rinjection").is_err());
-    }
-
-    #[test]
-    fn check_header_value_rejects_null() {
-        assert!(check_header_value("X-Test", "evil\0injection").is_err());
-    }
-
-    // ── check_base_url tests ─────────────────────────────────────────
-
-    #[test]
-    fn check_base_url_allows_production_urls() {
-        assert_eq!(
-            check_base_url("https://api.search.brave.com").unwrap(),
-            "https://api.search.brave.com"
-        );
-        assert_eq!(
-            check_base_url("https://api.search.brave.software").unwrap(),
-            "https://api.search.brave.software"
-        );
-        // Trailing slash stripped
-        assert_eq!(
-            check_base_url("https://api.search.brave.com/").unwrap(),
-            "https://api.search.brave.com"
-        );
-    }
-
-    #[test]
-    fn check_base_url_accepts_ipv4_loopback() {
-        assert_eq!(
-            check_base_url("http://127.0.0.1:8080").unwrap(),
-            "http://127.0.0.1:8080"
-        );
-        assert_eq!(
-            check_base_url("http://127.0.0.1").unwrap(),
-            "http://127.0.0.1"
-        );
-        // Full 127.0.0.0/8 range
-        assert_eq!(
-            check_base_url("http://127.255.255.255:3000").unwrap(),
-            "http://127.255.255.255:3000"
-        );
-        // Path preserved
-        assert_eq!(
-            check_base_url("http://127.0.0.1:8080/brave").unwrap(),
-            "http://127.0.0.1:8080/brave"
-        );
-        // Trailing slash stripped (prevents double-slash in URL construction)
-        assert_eq!(
-            check_base_url("http://127.0.0.1:8080/").unwrap(),
-            "http://127.0.0.1:8080"
-        );
-        // Multiple trailing slashes all stripped
-        assert_eq!(
-            check_base_url("http://127.0.0.1:8080///").unwrap(),
-            "http://127.0.0.1:8080"
-        );
-    }
-
-    #[test]
-    fn check_base_url_accepts_ipv6_loopback() {
-        assert_eq!(
-            check_base_url("http://[::1]:8080").unwrap(),
-            "http://[::1]:8080"
-        );
-        assert_eq!(check_base_url("http://[::1]").unwrap(), "http://[::1]");
-        assert_eq!(
-            check_base_url("http://[::1]:8080/v1").unwrap(),
-            "http://[::1]:8080/v1"
-        );
-    }
-
-    #[test]
-    fn check_base_url_accepts_localhost_hostname() {
-        // Skip if localhost doesn't resolve (unusual CI environments)
-        if ("localhost", 80u16).to_socket_addrs().is_err() {
-            return;
-        }
-        let result = check_base_url("http://localhost:8080").unwrap();
-        // TOCTOU defense: must be rewritten to a literal loopback IP
-        assert!(
-            !result.contains("localhost"),
-            "must rewrite localhost to literal IP, got: {result}"
-        );
-        assert!(
-            result.starts_with("http://127.") || result.starts_with("http://[::1]"),
-            "must resolve to loopback, got: {result}"
-        );
-        // Case-insensitive
-        assert!(check_base_url("http://LOCALHOST:8080").is_ok());
-        // No port
-        assert!(check_base_url("http://localhost").is_ok());
-        // Path preserved after localhost → IP rewrite
-        let with_path = check_base_url("http://localhost:8080/brave").unwrap();
-        assert!(
-            with_path.ends_with(":8080/brave"),
-            "path must be preserved, got: {with_path}"
-        );
-    }
-
-    #[test]
-    fn check_base_url_port_boundaries() {
-        assert!(check_base_url("http://127.0.0.1:1").is_ok());
-        assert!(check_base_url("http://127.0.0.1:65535").is_ok());
-        assert!(check_base_url("http://127.0.0.1:0").is_err()); // port 0
-        assert!(check_base_url("http://127.0.0.1:65536").is_err()); // u16 overflow
-        assert!(check_base_url("http://127.0.0.1:99999").is_err()); // u16 overflow
-        assert!(check_base_url("http://127.0.0.1:").is_err()); // empty port
-        assert!(check_base_url("http://[::1]:").is_err()); // empty port (IPv6)
-    }
-
-    #[test]
-    fn check_base_url_rejects_non_loopback_ips() {
-        assert!(check_base_url("http://192.168.1.1:8080").is_err()); // RFC 1918 private
-        assert!(check_base_url("http://10.0.0.1:8080").is_err()); // RFC 1918 private
-        assert!(check_base_url("http://0.0.0.0:8080").is_err()); // unspecified ≠ loopback
-        assert!(check_base_url("http://[::2]:8080").is_err()); // non-loopback IPv6
-        assert!(check_base_url("http://169.254.169.254:80").is_err()); // link-local / cloud metadata
-        assert!(check_base_url("http://[fe80::1]:8080").is_err()); // link-local IPv6
-    }
-
-    #[test]
-    fn check_base_url_rejects_ssrf_bypass_attempts() {
-        // Octal notation — Rust's strict Ipv4Addr parser per RFC 6943 rejects this
-        assert!(check_base_url("http://0177.0.0.1:8080").is_err());
-        // Decimal IP (2130706433 = 127.0.0.1) — not a valid Ipv4Addr, not "localhost"
-        assert!(check_base_url("http://2130706433:8080").is_err());
-        // Shorthand (127.1) — Rust rejects non-four-octet forms
-        assert!(check_base_url("http://127.1:8080").is_err());
-        // Hex IP — Rust rejects, not "localhost"
-        assert!(check_base_url("http://0x7f000001:8080").is_err());
-        // IPv4-mapped IPv6 — Ipv6Addr::is_loopback() returns false (rust-lang/rust#69772)
-        assert!(check_base_url("http://[::ffff:127.0.0.1]:8080").is_err());
-        assert!(check_base_url("http://[::ffff:7f00:1]:8080").is_err());
-        // Userinfo smuggling — @ makes the part after it the real host
-        assert!(check_base_url("http://user:pass@127.0.0.1:8080").is_err());
-        assert!(check_base_url("http://127.0.0.1@evil.com:8080").is_err());
-        // DNS service bypass — not "localhost", not a valid IP literal
-        assert!(check_base_url("http://127.0.0.1.nip.io:8080").is_err());
-        // Percent-encoded IP — code never decodes, raw string fails both parsers
-        assert!(check_base_url("http://%31%32%37.0.0.1:8080").is_err());
-        // Unicode confusable 'l' (U+217C) — eq_ignore_ascii_case is ASCII-only
-        assert!(check_base_url("http://\u{217C}ocalhost:8080").is_err());
-    }
-
-    #[test]
-    fn check_base_url_rejects_bad_scheme_or_structure() {
-        // https for localhost — must use http://
-        assert!(check_base_url("https://localhost:8080").is_err());
-        assert!(check_base_url("https://127.0.0.1:8080").is_err());
-        assert!(check_base_url("ftp://127.0.0.1:8080").is_err());
-        assert!(check_base_url("127.0.0.1:8080").is_err()); // no scheme
-        assert!(check_base_url("http://").is_err()); // empty host
-        assert!(check_base_url("not-a-url").is_err());
-        assert!(check_base_url("").is_err());
-        assert!(check_base_url("https://evil.com").is_err()); // not in allowlist
-        assert!(check_base_url("http:///127.0.0.1:8080").is_err()); // triple slash → empty host
-        assert!(check_base_url("http://127.0.0.1:8080?foo=bar").is_err()); // query contaminates port
-        assert!(check_base_url("http://127.0.0.1:8080#frag").is_err()); // fragment contaminates port
-    }
-
-    #[test]
-    fn check_base_url_rejects_malformed_ipv6() {
-        assert!(check_base_url("http://[::1").is_err()); // missing ]
-        assert!(check_base_url("http://[::1]garbage:8080").is_err()); // junk after bracket
-        assert!(check_base_url("http://[::1%25eth0]:8080").is_err()); // zone ID
-        assert!(check_base_url("http://[]:8080").is_err()); // empty brackets
-    }
-
-    #[test]
-    fn check_base_url_rejects_an_unbracketed_ipv6_address() {
-        // `::1:8080` used to pass: rsplit_once(':') read it as host `::1` port 8080, which
-        // is a loopback address, so bx accepted a URL ureq then refused — an argument
-        // mistake surfacing as exit 5 "invalid authority" rather than a usage error.
-        // The last is the full form of `::1`: matching on `::` alone missed it, and it
-        // reached ureq as `error: http: invalid authority`, exit 5.
-        for url in [
-            "http://::1:8080",
-            "http://::1",
-            "http://fe80::1:80",
-            "http://0:0:0:0:0:0:0:1:8080",
-        ] {
-            let err = check_base_url(url).unwrap_err();
-            assert!(err.contains("bracket an IPv6 address"), "{url}: {err}");
-        }
-        assert!(check_base_url("http://localhost:8080:9090").is_err());
-        // The bracketed forms are unaffected.
-        assert!(check_base_url("http://[::1]:8080").is_ok());
-    }
-
-    #[test]
-    fn check_endpoint_accepts_valid_paths() {
-        assert!(check_endpoint("/res/v1/web/search").is_ok());
-        assert!(check_endpoint("/res/v1/llm/context").is_ok());
-        assert!(check_endpoint("/beta/v2/new-endpoint").is_ok());
-        assert!(check_endpoint("/").is_ok());
-        assert!(check_endpoint("/res/v1/").is_ok()); // trailing slash
-        assert!(check_endpoint("/res/v1/foo..bar").is_ok()); // ".." as substring
-    }
-
-    #[test]
-    fn check_endpoint_rejects_missing_slash() {
-        assert!(check_endpoint("res/v1/web/search").is_err());
-    }
-
-    #[test]
-    fn check_endpoint_rejects_disallowed_chars() {
-        assert!(check_endpoint("/foo?bar=1").is_err()); // query string
-        assert!(check_endpoint("/foo#frag").is_err()); // fragment
-        assert!(check_endpoint("/foo@bar").is_err()); // authority
-        assert!(check_endpoint("/foo\\bar").is_err()); // backslash
-        assert!(check_endpoint("/foo%2e").is_err()); // percent encoding
-        assert!(check_endpoint("/foo;bar").is_err()); // semicolon
-        assert!(check_endpoint("/foo bar").is_err()); // space
-        assert!(check_endpoint("/foo\nbar").is_err()); // newline
-        assert!(check_endpoint("/foo\rbar").is_err()); // carriage return
-        assert!(check_endpoint("/foo\0bar").is_err()); // null
-    }
-
-    #[test]
-    fn check_endpoint_rejects_path_traversal() {
-        assert!(check_endpoint("/../admin").is_err());
-        assert!(check_endpoint("/res/../admin").is_err());
-        assert!(check_endpoint("/res/v1/..").is_err());
-    }
-
-    #[test]
-    fn check_endpoint_rejects_consecutive_slashes() {
-        assert!(check_endpoint("//evil.com").is_err());
-        assert!(check_endpoint("/res//v1").is_err());
-    }
-
-    #[test]
-    fn check_endpoint_single_dot_segment_allowed() {
-        assert!(check_endpoint("/res/./v1").is_ok()); // `.` is harmless (current dir)
-    }
-
-    #[test]
-    fn check_endpoint_rejects_empty_and_non_ascii() {
-        assert!(check_endpoint("").is_err()); // no leading `/`
-        assert!(check_endpoint("/res/caf\u{00e9}").is_err()); // non-ASCII byte rejected
-    }
-
-    #[test]
-    fn site_goggles_allowlist() {
-        let result = build_site_goggles(&["docs.rs".into(), "github.com".into()], &[]);
-        assert_eq!(
-            result.unwrap(),
-            "$discard\n$boost,site=docs.rs\n$boost,site=github.com"
-        );
-    }
-
-    #[test]
-    fn site_goggles_blocklist() {
-        let result = build_site_goggles(&[], &["w3schools.com".into(), "medium.com".into()]);
-        assert_eq!(
-            result.unwrap(),
-            "$discard,site=w3schools.com\n$discard,site=medium.com"
-        );
-    }
-
-    #[test]
-    fn site_goggles_empty() {
-        assert!(build_site_goggles(&[], &[]).is_none());
-    }
-
-    #[test]
-    fn site_goggles_single() {
-        let result = build_site_goggles(&["docs.rs".into()], &[]);
-        assert_eq!(result.unwrap(), "$discard\n$boost,site=docs.rs");
-    }
-
-    #[test]
-    fn warn_goggles_shell_expansion_triggers() {
-        // Smoke test: should not panic (warns on stderr)
-        warn_shell_expanded_goggles("=example.org");
-        warn_shell_expanded_goggles(",site=example.org");
-    }
-
-    #[test]
-    fn warn_goggles_shell_expansion_skips() {
-        // Should not warn (and not panic)
-        warn_shell_expanded_goggles("$site=example.org");
-        warn_shell_expanded_goggles("$boost=3,site=docs.rs");
-        warn_shell_expanded_goggles("@rules.goggle");
-        warn_shell_expanded_goggles("https://example.com/goggle");
-        warn_shell_expanded_goggles("");
-    }
-
-    #[test]
-    fn validate_domain_accepts_valid() {
-        assert!(validate_domain("docs.rs").is_ok());
-        assert!(validate_domain("my-site.example.com").is_ok());
-        assert!(validate_domain("under_score.io").is_ok());
-    }
-
-    #[test]
-    fn validate_domain_rejects_invalid() {
-        assert!(validate_domain("").is_err());
-        assert!(validate_domain("bad domain").is_err());
-        assert!(validate_domain("evil!.com").is_err());
-        assert!(validate_domain("path/slash").is_err());
-        // Goggles syntax characters must be rejected to prevent injection
-        assert!(validate_domain("$inject").is_err());
-        assert!(validate_domain("a,b=c").is_err());
-        assert!(validate_domain("a\nb").is_err());
-    }
-
-    // ── inject_default_subcommand_impl tests ────────────────────────
-
-    fn args(s: &str) -> Vec<String> {
-        s.split_whitespace().map(String::from).collect()
-    }
-
-    #[test]
-    fn inject_normal_query() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx rust-error")),
-            args("bx context rust-error")
-        );
-    }
-
-    #[test]
-    fn inject_known_subcommand_no_change() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx web query")),
-            args("bx web query")
-        );
-    }
-
-    #[test]
-    fn inject_double_dash_inserts_context() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx -- web")),
-            args("bx context -- web")
-        );
-    }
-
-    #[test]
-    fn inject_double_dash_with_normal_query() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx -- some-query")),
-            args("bx context -- some-query")
-        );
-    }
-
-    #[test]
-    fn inject_skips_global_value_flags() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --api-key KEY query")),
-            args("bx --api-key KEY context query")
-        );
-    }
-
-    #[test]
-    fn inject_help_no_change() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --help")),
-            args("bx --help")
-        );
-    }
-
-    #[test]
-    fn inject_double_dash_alone() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --")),
-            args("bx context --")
-        );
-    }
-
-    #[test]
-    fn inject_no_args() {
-        assert_eq!(inject_default_subcommand_impl(args("bx")), args("bx"));
-    }
-
-    #[test]
-    fn inject_subcommand_alone() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx web")),
-            args("bx web")
-        );
-    }
-
-    #[test]
-    fn inject_skips_multiple_value_flags() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --api-key KEY --timeout 30 query")),
-            args("bx --api-key KEY --timeout 30 context query")
-        );
-    }
-
-    #[test]
-    fn inject_value_flag_then_double_dash() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --timeout 30 -- web")),
-            args("bx --timeout 30 context -- web")
-        );
-    }
-
-    #[test]
-    fn inject_value_flag_at_end() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --timeout")),
-            args("bx --timeout")
-        );
-    }
-
-    #[test]
-    fn inject_unknown_flag_before_query() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --verbose query")),
-            args("bx --verbose context query")
-        );
-    }
-
-    #[test]
-    fn inject_equals_form_flag() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --api-key=KEY query")),
-            args("bx --api-key=KEY context query")
-        );
-    }
-
-    // ── inject_default_subcommand_impl with --config ───────────────
-
-    #[test]
-    fn inject_skips_config_flag() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --config /tmp/c.json myquery")),
-            args("bx --config /tmp/c.json context myquery")
-        );
-    }
-
-    #[test]
-    fn inject_config_equals_form() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --config=/tmp/c.json myquery")),
-            args("bx --config=/tmp/c.json context myquery")
-        );
-    }
-
-    #[test]
-    fn inject_config_with_subcommand() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --config /tmp/c.json web myquery")),
-            args("bx --config /tmp/c.json web myquery")
-        );
-    }
-
-    #[test]
-    fn inject_config_with_other_flags() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --config /tmp/c.json --timeout 60 myquery")),
-            args("bx --config /tmp/c.json --timeout 60 context myquery")
-        );
-    }
-
-    #[test]
-    fn inject_config_dangling_at_end() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --config")),
-            args("bx --config")
-        );
-    }
-
-    #[test]
-    fn inject_config_before_double_dash() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --config /tmp/c.json -- web")),
-            args("bx --config /tmp/c.json context -- web")
-        );
-    }
-
-    // ── unescape_inline_newlines tests ──────────────────────────────
-
-    #[test]
-    fn unescape_newline() {
-        assert_eq!(unescape_inline_newlines("a\\nb"), "a\nb");
-    }
-
-    #[test]
-    fn unescape_double_backslash() {
-        assert_eq!(unescape_inline_newlines("a\\\\nb"), "a\\nb");
-    }
-
-    #[test]
-    fn unescape_noop() {
-        assert_eq!(unescape_inline_newlines("plain text"), "plain text");
-    }
-
-    #[test]
-    fn unescape_trailing_backslash() {
-        assert_eq!(unescape_inline_newlines("end\\"), "end\\");
-    }
-
-    #[test]
-    fn unescape_other_escape() {
-        assert_eq!(unescape_inline_newlines("a\\tb"), "a\\tb");
-    }
-
-    #[test]
-    fn unescape_empty() {
-        assert_eq!(unescape_inline_newlines(""), "");
-    }
-
-    #[test]
-    fn unescape_only_newline() {
-        assert_eq!(unescape_inline_newlines("\\n"), "\n");
-    }
-
-    #[test]
-    fn unescape_newline_at_start() {
-        assert_eq!(unescape_inline_newlines("\\ntext"), "\ntext");
-    }
-
-    #[test]
-    fn unescape_newline_at_end() {
-        assert_eq!(unescape_inline_newlines("text\\n"), "text\n");
-    }
-
-    #[test]
-    fn unescape_consecutive_newlines() {
-        assert_eq!(unescape_inline_newlines("a\\n\\nb"), "a\n\nb");
-    }
-
-    #[test]
-    fn unescape_mixed() {
-        assert_eq!(unescape_inline_newlines("a\\nb\\\\c\\nd"), "a\nb\\c\nd");
-    }
-
-    #[test]
-    fn unescape_only_backslash() {
-        assert_eq!(unescape_inline_newlines("\\"), "\\");
-    }
-
-    #[test]
-    fn unescape_triple_backslash() {
-        assert_eq!(unescape_inline_newlines("\\\\\\"), "\\\\");
-    }
-
-    #[test]
-    fn unescape_triple_backslash_n() {
-        assert_eq!(unescape_inline_newlines("\\\\\\n"), "\\\n");
-    }
-
-    #[test]
-    fn unescape_quadruple_backslash() {
-        assert_eq!(unescape_inline_newlines("\\\\\\\\"), "\\\\");
-    }
-
-    // ── parse_extra ──────────────────────────────────────────────────
-
-    #[test]
-    fn parse_extra_basic() {
-        assert_eq!(parse_extra(&["key=value".into()]), vec![("key", "value")]);
-    }
-
-    #[test]
-    fn parse_extra_value_with_equals() {
-        assert_eq!(parse_extra(&["k=a=b".into()]), vec![("k", "a=b")]);
-    }
-
-    #[test]
-    fn parse_extra_empty_value() {
-        assert_eq!(parse_extra(&["key=".into()]), vec![("key", "")]);
-    }
-
-    #[test]
-    fn parse_extra_multiple() {
-        assert_eq!(
-            parse_extra(&["a=1".into(), "b=2".into()]),
-            vec![("a", "1"), ("b", "2")]
-        );
-    }
-
-    #[test]
-    fn parse_extra_empty_input() {
-        let empty: Vec<String> = vec![];
-        assert!(parse_extra(&empty).is_empty());
-    }
-
-    // ── inject_default_subcommand_impl with --extra / --endpoint ─────
-
-    #[test]
-    fn inject_extra_before_subcommand() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --extra foo=bar web query")),
-            args("bx --extra foo=bar web query")
-        );
-    }
-
-    #[test]
-    fn inject_extra_before_query() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --extra foo=bar query")),
-            args("bx --extra foo=bar context query")
-        );
-    }
-
-    #[test]
-    fn inject_extra_equals_form() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --extra=foo=bar query")),
-            args("bx --extra=foo=bar context query")
-        );
-    }
-
-    #[test]
-    fn inject_multiple_extras() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --extra a=1 --extra b=2 query")),
-            args("bx --extra a=1 --extra b=2 context query")
-        );
-    }
-
-    #[test]
-    fn inject_endpoint_before_subcommand() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --endpoint /custom web query")),
-            args("bx --endpoint /custom web query")
-        );
-    }
-
-    #[test]
-    fn inject_endpoint_before_query() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --endpoint /custom query")),
-            args("bx --endpoint /custom context query")
-        );
-    }
-
-    #[test]
-    fn inject_extra_at_end() {
-        // --extra with no value: loop ends without panic, clap will error later
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --extra")),
-            args("bx --extra")
-        );
-    }
-
-    #[test]
-    fn inject_endpoint_equals_form() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --endpoint=/custom query")),
-            args("bx --endpoint=/custom context query")
-        );
-    }
-
-    #[test]
-    fn inject_extra_and_endpoint_combined() {
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --extra a=1 --endpoint /p query")),
-            args("bx --extra a=1 --endpoint /p context query")
-        );
-    }
-
-    #[test]
-    fn inject_extra_value_looks_like_subcommand() {
-        // --extra consumes "web=1" as its value, not as a subcommand
-        assert_eq!(
-            inject_default_subcommand_impl(args("bx --extra web=1 query")),
-            args("bx --extra web=1 context query")
-        );
-    }
-}
+#[path = "main_tests.rs"]
+mod tests;
