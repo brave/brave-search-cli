@@ -609,6 +609,78 @@ fn site_goggles_single() {
 }
 
 #[test]
+fn goggles_value_is_a_list_only_when_a_url_has_company() {
+    let v =
+        |parts: &[&str]| goggles_value(&parts.iter().map(|p| Cow::from(*p)).collect::<Vec<_>>());
+    let url = "https://example.com/a.goggle";
+    // Unchanged: inline rules join into one string, and a lone value is sent as it is.
+    assert_eq!(
+        v(&["$boost=3,site=a.org", "$discard"]),
+        "$boost=3,site=a.org\n$discard"
+    );
+    assert_eq!(v(&[url]), url);
+    assert_eq!(v(&[""]), "");
+    assert_eq!(
+        v(&["$boost=3,site=a.org", url, "$discard"]),
+        serde_json::json!([url, "$boost=3,site=a.org\n$discard"])
+    );
+    assert_eq!(
+        v(&[url, "https://example.com/b"]),
+        serde_json::json!([url, "https://example.com/b"])
+    );
+    // An empty value adds no rules.
+    assert_eq!(v(&[url, ""]), url);
+    // Unchanged: `http://` is a rule to the API, not a hosted URL.
+    assert_eq!(
+        v(&["http://example.com/", "$discard"]),
+        "http://example.com/\n$discard"
+    );
+}
+
+/// Flags the API stopped reading still parse, under every name they had.
+#[test]
+fn context_still_accepts_the_flags_the_api_ignores() {
+    for flags in [
+        "--max-snippets 5 --max-snippets-per-url 2 --timezone UTC",
+        "--maximum-number-of-snippets 5 --maximum-number-of-snippets-per-url 2",
+    ] {
+        let args = format!("bx context q {flags}");
+        assert!(Cli::try_parse_from(args.split(' ')).is_ok(), "{flags}");
+    }
+}
+
+#[test]
+fn the_new_api_flags_parse_bare_and_with_a_value() {
+    for args in [
+        "bx context q --safesearch strict --freshness pw --spellcheck false --operators --operators-fallback false --enable-source-metadata",
+        "bx web q --operators-fallback --include-fetch-metadata false --enable-rich-callback",
+        "bx news q --operators-fallback false --include-fetch-metadata",
+        "bx videos q --operators-fallback --include-fetch-metadata",
+        "bx places q --geoloc -33.86x151.2",
+        "bx rich KEY",
+    ] {
+        assert!(Cli::try_parse_from(args.split(' ')).is_ok(), "{args}");
+    }
+    assert!(Cli::try_parse_from("bx context q --threshold disabled".split(' ')).is_err());
+}
+
+/// The API wants a location string or both coordinates, never both forms and never neither.
+#[test]
+fn local_suggest_takes_exactly_one_form_of_location() {
+    let parse = |args: &str| Cli::try_parse_from(args.split(' '));
+    assert!(parse("bx local-suggest coffee --location paris").is_ok());
+    assert!(parse("bx local-suggest coffee --latitude 1 --longitude -2").is_ok());
+    for bad in [
+        "bx local-suggest coffee",
+        "bx local-suggest coffee --latitude 1",
+        "bx local-suggest coffee --longitude 2",
+        "bx local-suggest coffee --location paris --latitude 1 --longitude 2",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn warn_goggles_shell_expansion_triggers() {
     // Smoke test: should not panic (warns on stderr)
     warn_shell_expanded_goggles("=example.org");
