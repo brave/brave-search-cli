@@ -189,7 +189,6 @@ enum Command {
     /// Search by query and/or location. Provide location via --location string
     /// or --latitude/--longitude coordinates. Returns names, addresses, ratings, hours.
     /// Query is optional — you can search by location alone.
-    /// To complete a place name as it is typed: bx local-suggest.
     ///
     /// Output: .results[] — array of {title, postal_address, contact}
     ///
@@ -1646,17 +1645,19 @@ impl GogglesArgs {
     }
 }
 
-/// The `goggles` parameter for the resolved `--goggles` values: the inline rules as one
-/// definition, one rule per line. A hosted URL cannot share a string with anything else, so
-/// several goggles are a list: each URL, then the inline rules. Only `https://` is a hosted
-/// URL to the API; an `http://` value is a rule.
+/// The `goggles` parameter for the resolved `--goggles` values. Without a hosted URL it is
+/// the values joined, one rule per line. A URL cannot share a string with anything else (the
+/// API then applies none of it), so with one the goggles are a list: each URL, then the rules.
 fn goggles_value(parts: &[Cow<str>]) -> serde_json::Value {
-    let (mut list, rules): (Vec<&str>, Vec<&str>) = parts
-        .iter()
-        .map(AsRef::as_ref)
-        .partition(|p| p.starts_with("https://"));
+    // What the API takes for a hosted goggle: `https://`, a host and a path.
+    let hosted = |p: &&str| p.strip_prefix("https://").is_some_and(|r| r.contains('/'));
+    let (mut list, rules): (Vec<&str>, Vec<&str>) =
+        parts.iter().map(AsRef::as_ref).partition(hosted);
     let rules = rules.join("\n");
-    if !rules.is_empty() || list.is_empty() {
+    if list.is_empty() {
+        return rules.into();
+    }
+    if !rules.is_empty() {
         list.push(&rules);
     }
     if let [one] = list[..] {
