@@ -630,7 +630,11 @@ fn goggles_value_is_a_list_only_when_a_url_has_company() {
     );
     // An empty value adds no rules.
     assert_eq!(v(&[url, ""]), url);
-    // Unchanged: `http://` is a rule to the API, not a hosted URL.
+    // Unchanged: to the API these are rules, not hosted URLs.
+    assert_eq!(
+        v(&["https://example.com", "$discard"]),
+        "https://example.com\n$discard"
+    );
     assert_eq!(
         v(&["http://example.com/", "$discard"]),
         "http://example.com/\n$discard"
